@@ -12,10 +12,11 @@ from typing import Any
 
 from . import __version__
 from .codex import run_codex_task
-from .config import default_config_path, load_config, write_default_config
+from .config import default_config_path, load_config, windows_powershell_path, write_default_config
 from .doctor import format_doctor, run_doctor
 from .opus import ALLOWED_STAGES, run_opus_review
 from .quota import collect_snapshot, format_summary, render_html
+from .security import windows_subprocess_kwargs
 from .web import serve_dashboard
 
 
@@ -30,6 +31,8 @@ def _repo_root() -> Path:
 
 def _update_gemini_skills_json(skills_root: Path, *, remove: bool = False) -> Path:
     cfg_path = Path.home() / ".gemini" / "config" / "skills.json"
+    if sys.platform == "win32" and remove and not cfg_path.exists():
+        return cfg_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {"entries": []}
     if cfg_path.is_file():
@@ -37,11 +40,15 @@ def _update_gemini_skills_json(skills_root: Path, *, remove: bool = False) -> Pa
             parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
             if isinstance(parsed, dict):
                 data = parsed
+            elif sys.platform == "win32":
+                raise ValueError(f"技能索引格式无效，已保留原文件：{cfg_path}")
         except json.JSONDecodeError:
             raise ValueError(f"无法解析现有 {cfg_path}，请先手动修复 JSON 格式。")
 
     entries = data.get("entries")
     if not isinstance(entries, list):
+        if sys.platform == "win32" and "entries" in data:
+            raise ValueError(f"技能索引 entries 应为数组，已保留原文件：{cfg_path}")
         entries = []
 
     target_str = str(skills_root.resolve())
@@ -51,9 +58,14 @@ def _update_gemini_skills_json(skills_root: Path, *, remove: bool = False) -> Pa
         if not (
             isinstance(e, dict)
             and isinstance(e.get("path"), str)
-            and (Path(e["path"]).expanduser().resolve(strict=False) == Path(target_str) or "triplus" in e["path"].lower())
+            and (
+                Path(e["path"]).expanduser().resolve(strict=False) == Path(target_str)
+                or (sys.platform != "win32" and "triplus" in e["path"].lower())
+            )
         )
     ]
+    if sys.platform == "win32" and remove and filtered == entries:
+        return cfg_path
     if not remove:
         filtered.append({"path": target_str})
     data["entries"] = filtered
@@ -174,6 +186,52 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def _cmd_hud(args: argparse.Namespace) -> int:
+    if sys.platform == "win32":
+        override = os.environ.get("TRIPLUS_WIN_HUD_SCRIPT")
+        script = Path(override).expanduser() if override else _repo_root() / "windows/TriplusHUD/TriplusHUD.ps1"
+        if not script.is_file() or script.suffix.lower() != ".ps1":
+            print(f"未找到 Windows 浮窗脚本 {script}。请使用 triplus dashboard。")
+            return 1
+        ps = windows_powershell_path()
+        if not ps.is_file():
+            print(f"未找到 Windows PowerShell：{ps}")
+            return 1
+        try:
+            python = Path(sys.executable)
+            if python.name.lower() == "pythonw.exe":
+                python = python.with_name("python.exe")
+            try:
+                python = python.resolve()
+            except OSError:
+                pass
+            proc = subprocess.Popen(
+                [str(ps), "-NoProfile", "-STA", "-File", str(script.resolve())],
+                env={**os.environ, "TRIPLUS_HUD_PYTHON": str(python)},
+                encoding="utf-8", errors="replace", **windows_subprocess_kwargs(),
+            )
+            try:
+                rc = proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                # GUI stayed running past startup; reap in background without blocking CLI.
+                import threading
+                threading.Thread(target=proc.wait, daemon=True).start()
+                return 0
+            if rc == 0:
+                return 0
+            if rc == 2:
+                print(
+                    "Windows 浮窗无法在当前受限语言模式或执行策略下启动（exit 2）；"
+                    "请改用 `triplus quota --summary` 或 `triplus dashboard`。"
+                )
+            else:
+                print(
+                    f"Windows 浮窗启动后异常退出（exit {rc}）；"
+                    "请改用 `triplus quota --summary` 或 `triplus dashboard`。"
+                )
+            return int(rc)
+        except OSError as exc:
+            print(f"无法启动 Windows 浮窗：{exc}；请改用 `triplus quota --summary` 或 `triplus dashboard`。")
+            return 1
     if sys.platform != "darwin":
         print("原生浮窗 TriplusHUD.app 仅支持 macOS；其他平台请运行 `triplus dashboard` 打开本机同心圆环网页看板。")
         return 1
@@ -299,7 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.set_defaults(func=_cmd_dashboard)
 
     # hud
-    p_h = sub.add_parser("hud", help="构建或启动原生 macOS 桌面浮窗 TriplusHUD.app")
+    p_h = sub.add_parser("hud", help="启动 Windows WPF 浮窗" if sys.platform == "win32" else "构建或启动原生 macOS 桌面浮窗 TriplusHUD.app")
     p_h.add_argument("--build", action="store_true", help="先编译再启动")
     p_h.set_defaults(func=_cmd_hud)
 

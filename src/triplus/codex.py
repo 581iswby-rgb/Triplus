@@ -14,6 +14,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -21,7 +22,15 @@ from pathlib import Path
 from typing import Any
 
 from .config import find_codex_binary, load_config, resolve_telemetry_path
-from .security import append_jsonl_locked, validate_safe_id, validate_workdir_path
+from .security import (
+    append_jsonl_locked,
+    is_reparse_point,
+    is_windows_batch_file,
+    resolve_windows_batch_to_node,
+    validate_safe_id,
+    validate_workdir_path,
+    windows_subprocess_kwargs,
+)
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox"}
 SKIP_FILES = {".DS_Store"}
@@ -43,6 +52,16 @@ def snapshot_metadata(root: Path) -> tuple[dict[str, tuple[int, int, str]], bool
     capped = False
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        if os.name == "nt":
+            # os.walk on older Python versions can descend into junctions.
+            safe_dirs = []
+            for directory in dirnames:
+                try:
+                    if not is_reparse_point(Path(dirpath) / directory):
+                        safe_dirs.append(directory)
+                except OSError:
+                    continue
+            dirnames[:] = safe_dirs
         for fname in sorted(filenames):
             if fname in SKIP_FILES:
                 continue
@@ -53,6 +72,8 @@ def snapshot_metadata(root: Path) -> tuple[dict[str, tuple[int, int, str]], bool
             rel = str(fpath.relative_to(root))
             try:
                 st = fpath.lstat()
+                if os.name == "nt" and is_reparse_point(fpath):
+                    continue
                 if os.path.islink(fpath):
                     manifest[rel] = (st.st_size, st.st_mtime_ns, f"symlink:{os.readlink(fpath)}")
                 else:
@@ -116,7 +137,8 @@ def git_summary(workdir: Path) -> dict[str, Any] | None:
         inside = subprocess.run(
             ["git", "-C", str(workdir), "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=5,
             check=False,
         )
@@ -125,14 +147,16 @@ def git_summary(workdir: Path) -> dict[str, Any] | None:
         status = subprocess.run(
             ["git", "-C", str(workdir), "status", "--short"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=5,
             check=False,
         )
         stat = subprocess.run(
             ["git", "-C", str(workdir), "diff", "--stat"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=5,
             check=False,
         )
@@ -312,12 +336,25 @@ def run_codex_task(
                 cmd.append("--ephemeral")
             cmd.append("-")
 
+        if is_windows_batch_file(resolved_codex):
+            direct = resolve_windows_batch_to_node(Path(resolved_codex))
+            if direct:
+                cmd[:1] = direct
+            else:
+                # cmd.exe can interpret metacharacters even with a list of args.
+                # Only the two fixed TOML assignments may contain quotes.
+                safe = re.compile(r'[\w .:/\\=-]+|(?:model_reasoning_effort|sandbox_mode)="[\w.-]+"')
+                if (not re.fullmatch(r"[\w][\w./:-]*", model)
+                        or not all(safe.fullmatch(str(arg)) for arg in cmd)):
+                    return 2, {"ok": False, "error": "安全拦截：Codex 批处理参数不安全，请使用原生 codex.exe。"}
+
         proc = subprocess.run(
             cmd,
             input=prompt,
             cwd=str(resolved_wd),
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=eff_timeout,
             check=False,
         )

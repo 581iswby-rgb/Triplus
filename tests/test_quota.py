@@ -2,16 +2,28 @@ import datetime as dt
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from triplus.quota import collect_snapshot, compute_routing, fetch_codex_quota, render_html
 
 
 class QuotaTests(unittest.TestCase):
     def _make_executable(self, path: Path, content: str) -> str:
+        if sys.platform == "win32":
+            # CreateProcess does not interpret a Python shebang. Still run a real child.
+            popen = subprocess.Popen
+
+            def run_stub(args, **kwargs):
+                return popen([sys.executable, *args] if args[0] == str(path) else args, **kwargs)
+
+            launcher = patch.object(subprocess, "Popen", run_stub)
+            launcher.start()
+            self.addCleanup(launcher.stop)
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return str(path)

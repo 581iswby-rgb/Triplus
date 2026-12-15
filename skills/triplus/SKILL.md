@@ -8,7 +8,7 @@ description: >-
   gpt-6.3-astra (high difficulty) or gpt-6.1-sol (low difficulty / low-quota
   fallback). Also provides real-time concentric-ring quota dashboards (in-chat
   Generative UI card, cross-platform loopback web dashboard, and native macOS
-  floating HUD). Use when the user invokes Triplus, asks Neon to supervise Codex
+  and Windows HUDs). Use when the user invokes Triplus, asks Neon to supervise Codex
   Plus execution, requests Opus 5.5 direction/tone gating with Codex execution,
   or asks to inspect agent remaining quotas / open the Triplus HUD or dashboard.
 ---
@@ -62,6 +62,7 @@ triplus quota --json
   1. 运行 `triplus quota --html - --html-mode inline` 获取自包含同心圆环 HTML；
   2. 使用原生 `write_file` 写入当前会话 `<Artifact Directory Path>/triplus_quota_dashboard.html`（设置 `UserFacing: true, RequestFeedback: false`）；
   3. 在回复中用 `<agent-embed src="file:///<Artifact Directory Path>/triplus_quota_dashboard.html"></agent-embed>` 内嵌展示。
+- **Windows WPF 浮窗与托盘 / Windows HUD and tray**：执行 `triplus hud`。主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。语言模式受限时使用 `triplus quota --summary` 或 `triplus dashboard`。离屏预览仅验证渲染，不代表桌面交互已验收。
 - **macOS 原生桌面浮窗 + 菜单栏小卡片**：
   ```bash
   triplus hud          # 启动已构建的 TriplusHUD.app

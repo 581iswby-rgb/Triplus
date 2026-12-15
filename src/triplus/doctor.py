@@ -11,13 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import default_config_path, find_agy_binary, find_codex_binary, load_config
+from .config import default_config_path, find_agy_binary, find_codex_binary, load_config, windows_powershell_path
 from .quota import collect_snapshot
+from .security import windows_subprocess_kwargs
 
 
 def _cmd_line(args: list[str], timeout: int = 10) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, check=False, **windows_subprocess_kwargs(),
+        )
         out = (proc.stdout or proc.stderr or "").strip().splitlines()
         return proc.returncode == 0, (out[0] if out else f"rc={proc.returncode}")
     except Exception as exc:
@@ -93,6 +97,15 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
             "detail": ", ".join(reg_hits) if reg_hits else "未在 ~/.gemini/config/ 检测到 triplus 注册（运行 `triplus install` 注册）",
         }
     )
+
+    if sys.platform == "win32":
+        ps = windows_powershell_path()
+        checks.append({"name": "windows_powershell", "ok": ps.is_file(), "detail": str(ps)})
+        checks.append({
+            "name": "windows_appdata_hint", "ok": True,
+            "detail": "请自行检查 Microsoft Store Python 的 AppData 重定向："
+                      "python -c \"import os, pathlib; print(pathlib.Path(os.environ.get('APPDATA','')).resolve())\"",
+        })
 
     if sys.platform == "darwin":
         swiftc = shutil.which("swiftc")

@@ -1,9 +1,11 @@
 import json
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from triplus.codex import run_codex_task
 from triplus.opus import run_opus_review
@@ -11,13 +13,23 @@ from triplus.opus import run_opus_review
 
 class CodexAndOpusTests(unittest.TestCase):
     def _make_executable(self, path: Path, content: str) -> str:
+        if sys.platform == "win32":
+            # CreateProcess does not interpret a Python shebang. Still run a real child.
+            popen = subprocess.Popen
+
+            def run_stub(args, **kwargs):
+                return popen([sys.executable, *args] if args[0] == str(path) else args, **kwargs)
+
+            launcher = patch.object(subprocess, "Popen", run_stub)
+            launcher.start()
+            self.addCleanup(launcher.stop)
         path.write_text(content, encoding="utf-8")
         path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return str(path)
 
     def test_codex_blocks_disallowed_model_and_danger_sandbox_and_bad_resume_id(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            work = Path(td) / "proj"
+            work = Path(td).resolve() / "proj"
             work.mkdir()
 
             rc, out = run_codex_task(model="gpt-6.2-sol", workdir=work, prompt="hi", telemetry_override="")
@@ -56,11 +68,11 @@ class CodexAndOpusTests(unittest.TestCase):
 
     def test_codex_mock_exec_and_resume_detects_file_changes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            work = Path(td) / "proj"
+            work = Path(td).resolve() / "proj"
             work.mkdir()
             (work / "existing.txt").write_text("v1\n", encoding="utf-8")
 
-            mock_codex = Path(td) / "mock_codex.py"
+            mock_codex = Path(td).resolve() / "mock_codex.py"
             self._make_executable(
                 mock_codex,
                 f"""#!{sys.executable}
@@ -110,7 +122,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "out
 
     def test_opus_validates_id_truncates_prompt_and_parses_structured_verdict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            work = Path(td) / "proj"
+            work = Path(td).resolve() / "proj"
             work.mkdir()
 
             rc_bad, out_bad = run_opus_review(
@@ -122,7 +134,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "out
             self.assertEqual(rc_bad, 2)
             self.assertIn("conversation_id", out_bad["error"])
 
-            mock_agy = Path(td) / "mock_agy.py"
+            mock_agy = Path(td).resolve() / "mock_agy.py"
             self._make_executable(
                 mock_agy,
                 f"""#!{sys.executable}

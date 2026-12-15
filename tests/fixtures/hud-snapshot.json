@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "collected_at_local": "2026-01-01 14:32:00 UTC",
+  "antigravity": {
+    "ok": true,
+    "gemini": {
+      "five_hour": {"remaining_pct": 86, "countdown": "2h 18m"},
+      "weekly": {"remaining_pct": 100, "countdown": "6d 8h"}
+    },
+    "claude": {
+      "five_hour": {"remaining_pct": 64.5, "countdown": "38m"},
+      "weekly": {"remaining_pct": 18, "countdown": "3d 7h"}
+    }
+  },
+  "codex": {
+    "ok": true,
+    "codex": {
+      "ordinary_usage_allowed": true,
+      "five_hour": {"remaining_pct": 42, "countdown": "1h 6m"},
+      "weekly": {"remaining_pct": 0, "countdown": "已重置"},
+      "reset_credits_available": 2
+    }
+  },
+  "routing": {
+    "warn_threshold_pct": 20,
+    "critical_threshold_pct": 10,
+    "agents": {"codex": {"recommended_high_model": "gpt-6.3-astra"}}
+  }
+}

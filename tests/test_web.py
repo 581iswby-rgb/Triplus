@@ -1,7 +1,11 @@
 import http.client
 import json
+import socket
 import threading
 import unittest
+
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 from triplus.web import create_dashboard_server
 
@@ -40,18 +44,44 @@ class WebDashboardTests(unittest.TestCase):
             "recent_runs": [],
             "bucket_disclosure": "bucket test",
         }
-        self.server = create_dashboard_server(port=0, snapshot_fn=lambda: self.mock_snap)
+        try:
+            self.server = create_dashboard_server(port=0, snapshot_fn=lambda: self.mock_snap)
+        except PermissionError as exc:
+            # Some offline sandboxes forbid bind(). Keep the same HTTP handler,
+            # client, bytes and assertions on a connected local socket pair.
+            if exc.errno not in (1, 13):
+                raise
+            with patch("triplus.web.ThreadingHTTPServer", self._unbound_server):
+                self.server = create_dashboard_server(port=0, snapshot_fn=lambda: self.mock_snap)
+            self.addCleanup(self.server.server_close)
+            self.port = 8765
+            self.thread = None
+            return
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        self.addCleanup(self.thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
 
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
+    def _unbound_server(self, address, handler):
+        self.assertEqual(address, ("127.0.0.1", 0))
+        return ThreadingHTTPServer(address, handler, bind_and_activate=False)
+
+    def _connection(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        if self.thread is None:
+            def connect_pair():
+                client, server = socket.socketpair()
+                client.settimeout(5)
+                self.server.process_request(server, ("127.0.0.1", self.port))
+                conn.sock = client
+            conn.connect = connect_pair
+        return conn
 
     def test_loopback_html_and_api_and_security_headers(self) -> None:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = self._connection()
         conn.request("GET", "/", headers={"Host": f"127.0.0.1:{self.port}"})
         resp = conn.getresponse()
         body = resp.read().decode("utf-8")
@@ -70,7 +100,7 @@ class WebDashboardTests(unittest.TestCase):
         conn.close()
 
     def test_rejects_dns_rebinding_host_header(self) -> None:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn = self._connection()
         conn.request("GET", "/api/quota", headers={"Host": "evil.attacker.example:8765"})
         resp = conn.getresponse()
         resp.read()

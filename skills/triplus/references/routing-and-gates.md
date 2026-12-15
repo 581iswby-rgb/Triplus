@@ -84,4 +84,7 @@
 | Codex 返工 | `triplus codex --model <m> --effort <lvl> --workdir <dir> --resume <thread_id> --prompt <feedback>` |
 | 跨平台实时网页看板 | `triplus dashboard` |
 | macOS 原生浮窗 | `triplus hud` / `triplus hud --build` |
+| Windows WPF 浮窗与托盘 / Windows HUD and tray | `triplus hud`，环境检查用 `triplus doctor` |
 | 初始化/查看配置 | `triplus config init` / `triplus config show` |
+
+主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。浮窗使用 `triplus quota --json` 的额度桶和路由建议。刷新失败时先查摘要，勿将上次数据显示为最新额度。受限环境改用网页看板。Offline previews use synthetic data and cannot establish live routing or desktop behavior.

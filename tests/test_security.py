@@ -38,7 +38,7 @@ class SecurityTests(unittest.TestCase):
 
     def test_validate_workdir_blocks_root_home_and_sensitive_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fake_home = Path(td) / "home"
+            fake_home = Path(td).resolve() / "home"
             fake_home.mkdir()
             ssh_dir = fake_home / ".ssh"
             ssh_dir.mkdir()
@@ -58,7 +58,12 @@ class SecurityTests(unittest.TestCase):
 
             # Blocked: symlink escaping into ~/.ssh
             sneaky_link = project_dir / "escape_link"
-            sneaky_link.symlink_to(ssh_dir)
+            if os.name == "nt":
+                # Junctions do not require Developer Mode or symlink privileges.
+                import _winapi
+                _winapi.CreateJunction(str(ssh_dir), str(sneaky_link))
+            else:
+                sneaky_link.symlink_to(ssh_dir)
             with self.assertRaises(ValueError):
                 validate_workdir_path(sneaky_link, home_dir=fake_home)
 
@@ -86,7 +91,7 @@ class SecurityTests(unittest.TestCase):
 
     def test_append_jsonl_locked_rotates_and_sets_0600(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            log_path = Path(td) / "runs.jsonl"
+            log_path = Path(td).resolve() / "runs.jsonl"
             for i in range(8):
                 append_jsonl_locked(log_path, {"idx": i, "accountId": "secret"}, max_entries=5)
             lines = [json.loads(ln) for ln in log_path.read_text(encoding="utf-8").splitlines()]

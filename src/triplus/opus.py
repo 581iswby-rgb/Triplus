@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from .config import find_agy_binary, load_config, resolve_telemetry_path
-from .security import append_jsonl_locked, validate_safe_id, validate_workdir_path
+from .security import (
+    append_jsonl_locked,
+    is_windows_batch_file,
+    resolve_windows_batch_to_node,
+    validate_safe_id,
+    validate_workdir_path,
+    windows_subprocess_kwargs,
+)
 
 ALLOWED_STAGES = ("kickoff", "drift", "final")
 
@@ -66,7 +73,7 @@ def build_prompt(stage: str, brief: str, context_text: str | None, *, max_chars:
     parts = [
         f"[TRIPLUS REVIEW GATE | STAGE: {stage}]",
         "角色职责：你仅负责审核方向、基调、边界与交付质量，由监管模型调度执行层落地。",
-        "严格只读限制：禁止修改任何文件，禁止执行写操作或破坏性命令；如需核查事实仅做最小只读读取。",
+        "严格只读与无头执行限制：禁止修改任何文件，严禁调用任何终端/Shell 命令（无头审核模式下调用命令会被权限拦截导致失败）；请直接依据以下简报与上下文输出评审结论，不要调用工具。",
         stage_instructions[stage],
         "",
         "=== 任务简报 / 审核对象 ===",
@@ -142,6 +149,18 @@ def run_opus_review(
             "fallback_hint": f"可使用 Antigravity 原生 swarm 工具添加 model='{model_id}' 的只读审核员。",
         }
 
+    prefix = [resolved_agy]
+    if is_windows_batch_file(resolved_agy):
+        direct = resolve_windows_batch_to_node(Path(resolved_agy))
+        if not direct:
+            return 2, {
+                "ok": False, "model": model_id, "effort": chosen_effort, "stage": stage,
+                "error": "为防范 Windows .cmd/.bat BatBadBut 注入，已拦截审核请求。请指向原生 agy.exe 或使用 Antigravity 原生 swarm。",
+                "fallback_recommended": True,
+                "fallback_hint": "设置 TRIPLUS_AGY_BIN 指向 agy.exe，或改用 Antigravity 原生 swarm 备用通道。",
+            }
+        prefix = direct
+
     eff_timeout = int(timeout if timeout is not None else rcfg.get("timeout_seconds", 180))
     max_chars = int(rcfg.get("max_prompt_chars", 64000))
     full_prompt, was_truncated = build_prompt(stage, prompt, context_text, max_chars=max_chars)
@@ -159,7 +178,7 @@ def run_opus_review(
             json.dump(REVIEW_SCHEMA, tf, ensure_ascii=False)
 
         cmd = [
-            resolved_agy,
+            *prefix,
             "--model",
             model_id,
             "--mode",
@@ -179,10 +198,18 @@ def run_opus_review(
             cmd,
             cwd=resolved_workdir,
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=eff_timeout + 30,
             check=False,
         )
+    except OSError as exc:
+        if os.name != "nt":
+            raise
+        return 1, {
+            "ok": False, "fallback_recommended": True, "error": f"无法启动审核：{exc}",
+            "fallback_hint": "请检查 agy 路径或缩短输入，或改用 Antigravity 原生 swarm。",
+        }
     except subprocess.TimeoutExpired:
         duration = round(time.monotonic() - started, 2)
         return 1, {

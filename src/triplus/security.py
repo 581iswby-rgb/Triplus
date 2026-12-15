@@ -5,9 +5,14 @@ from __future__ import annotations
 import copy
 import html
 import json
+import ntpath
 import os
 import re
-from pathlib import Path
+import shutil
+import stat
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 # Safe identifier pattern for conversation_id / thread_id (prevents leading-dash flag injection)
@@ -82,6 +87,130 @@ def _is_same_or_child(candidate: Path, base: Path) -> bool:
         return False
 
 
+def _expand_windows_vars(value: str, env: Mapping[str, str]) -> str:
+    return re.sub(r"%([^%]+)%", lambda m: env.get(m[1].upper(), m[0]), value)
+
+
+def validate_windows_path_rules(
+    raw_path: str, *, env: Mapping[str, str] | None = None, extra_forbidden: Sequence[str] = ()
+) -> str:
+    """Check a fully qualified Windows path without consulting the host filesystem."""
+    variables = {k.upper(): v for k, v in (os.environ if env is None else env).items() if v}
+    raw = _expand_windows_vars(raw_path, variables).replace("/", "\\")
+    if raw.startswith("\\\\") or not re.match(r"^[a-zA-Z]:\\", raw):
+        raise ValueError("安全拦截：仅允许本地盘符绝对路径，禁止设备和 UNC 路径。")
+    if re.search(r"~[0-9]+", raw):
+        raise ValueError("安全拦截：禁止 Windows 8.3 短文件名。")
+    if re.search(r'[:*?"<>|\x00-\x1f]', raw[2:]) or any(
+        part not in (".", "..") and part.endswith((" ", ".")) for part in raw.split("\\")
+    ):
+        raise ValueError("安全拦截：Windows 路径含非法字符或尾随空格、句点。")
+
+    path = PureWindowsPath(ntpath.normpath(raw))
+    profile = variables.get("USERPROFILE")
+    if path == path.parent or (profile and path == PureWindowsPath(ntpath.normpath(profile))):
+        raise ValueError("安全拦截：禁止盘符根目录或用户主目录。")
+
+    drive = variables.get("SYSTEMDRIVE", "C:").rstrip("\\/")
+    blocked = [drive + "\\" + name for name in ("Windows", "Program Files", "Program Files (x86)", "ProgramData")]
+    for key in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA"):
+        if key in variables:
+            blocked.append(variables[key])
+    if profile:
+        for rel in (*DEFAULT_FORBIDDEN_HOME_SUBDIRS, r"AppData\Roaming\triplus",
+                    r"AppData\Local\triplus", r"AppData\Roaming\npm"):
+            blocked.append(ntpath.join(profile, rel))
+    for key, sub in (("APPDATA", "npm"), ("APPDATA", "triplus"), ("LOCALAPPDATA", "triplus")):
+        if key in variables:
+            blocked.append(ntpath.join(variables[key], sub))
+    for key in ("TRIPLUS_CONFIG_DIR", "TRIPLUS_STATE_DIR"):
+        if key in variables:
+            blocked.append(variables[key])
+    for item in (*blocked, *extra_forbidden):
+        if not item:
+            continue
+        base = _expand_windows_vars(str(item), variables).replace("/", "\\")
+        if profile and (base == "~" or base.startswith("~\\")):
+            base = ntpath.join(profile, base[2:])
+        if path.is_relative_to(PureWindowsPath(ntpath.normpath(base))):
+            raise ValueError(f"安全拦截：禁止 Windows 敏感目录及其子目录（{base}）。")
+    return str(path)
+
+
+def is_reparse_point(path: Path) -> bool:
+    """Include junctions on Python versions without Path.is_junction()."""
+    return bool(getattr(path.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def is_windows_batch_file(binary_path: str | Path) -> bool:
+    return str(binary_path).rstrip(" .").lower().endswith((".cmd", ".bat"))
+
+
+# npm cmd-shim uses a literal node command or the _prog variable.
+_NODE_CALL = re.compile(
+    r'(?:^|[&|])[ \t]*@?(?:call[ \t]+)?'
+    r'(?P<node>"[^"\r\n]+"|[^\s"]+)[ \t]+'
+    r'(?P<js>"[^"\r\n]+\.js"|[^\s"]+\.js)[ \t]*(?:%\*)?[ \t]*$',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _shim_path(token: str, directory: Path) -> Path | None:
+    token = token.strip('"').replace("\\", "/")
+    if token.startswith("//") or "\0" in token:
+        return None
+    prefix = re.match(r"^%(?:~dp0|dp0%)/?", token, re.I)
+    if prefix:
+        token = token[prefix.end():]
+        if ":" in token or token.startswith("/"):
+            return None
+    if "%" in token or ".." in token.split("/"):
+        return None
+    return directory / token
+
+
+def resolve_windows_batch_to_node(batch_path: Path) -> list[str] | None:
+    """Recognize a fixed local npm entry point. Never interpret batch commands."""
+    if not is_windows_batch_file(batch_path) or str(batch_path).replace("/", "\\").startswith("\\\\"):
+        return None
+    try:
+        batch = batch_path.resolve(strict=True)
+        if not batch.is_file() or batch.stat().st_size > 65536:
+            return None
+        directory = batch.parent
+        entries = set()
+        for match in _NODE_CALL.finditer(batch.read_text(encoding="utf-8-sig")):
+            command = match["node"].strip('"')
+            if command.lower() in ("node", "node.exe", "%_prog%"):
+                node = directory / "node.exe"
+                if not node.is_file():
+                    found = shutil.which("node.exe")
+                    if not found or not Path(found).is_absolute() or str(found).replace("/", "\\").startswith("\\\\"):
+                        return None
+                    node = Path(found)
+            else:
+                node = _shim_path(command, directory)
+            entry = _shim_path(match["js"], directory)
+            if not node or node.name.lower() != "node.exe" or not entry:
+                return None
+            node = node.resolve(strict=True)
+            entry = entry.resolve(strict=True)
+            if node.name.lower() != "node.exe" or entry.suffix.lower() != ".js" or not entry.is_relative_to(directory):
+                return None
+            if any(str(f).replace("/", "\\").startswith("\\\\") or not f.is_file() for f in (node, entry)):
+                return None
+            entries.add((str(node), str(entry)))
+        return list(entries.pop()) if len(entries) == 1 else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def windows_subprocess_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
 def validate_workdir_path(
     raw_path: str | Path,
     *,
@@ -89,7 +218,28 @@ def validate_workdir_path(
     home_dir: Path | None = None,
 ) -> Path:
     """Resolve symlinks and reject root, home root, system directories, and credential directories."""
-    p = Path(raw_path).expanduser().resolve(strict=False)
+    if os.name == "nt":
+        env = {k.upper(): v for k, v in os.environ.items()}
+        if home_dir is not None:
+            env["USERPROFILE"] = str(home_dir)
+        else:
+            env.setdefault("USERPROFILE", str(Path.home()))
+        expanded = Path(_expand_windows_vars(str(raw_path), env)).expanduser()
+        # Check before resolve() can erase a short name or follow a junction.
+        candidate = expanded if expanded.is_absolute() else Path.cwd() / expanded
+        validate_windows_path_rules(str(candidate), env=env, extra_forbidden=extra_forbidden)
+        try:
+            for component in (*reversed(candidate.parents), candidate):
+                if component == component.parent:
+                    continue
+                if is_reparse_point(component):
+                    raise ValueError(f"安全拦截：工作目录含重解析点或 junction（{component}）。")
+            p = candidate.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"无法验证 Windows 工作目录：{candidate}") from exc
+        validate_windows_path_rules(str(p), env=env, extra_forbidden=extra_forbidden)
+    else:
+        p = Path(raw_path).expanduser().resolve(strict=False)
     if not p.exists() or not p.is_dir():
         raise ValueError(f"工作目录不存在或不是目录: {p}")
 
@@ -126,6 +276,8 @@ def validate_workdir_path(
     for custom in extra_forbidden:
         if not custom:
             continue
+        if os.name == "nt":
+            custom = _expand_windows_vars(str(custom), env)
         f_custom = Path(custom).expanduser().resolve(strict=False)
         if _is_same_or_child(p, f_custom):
             raise ValueError(f"安全拦截：目录 {p} 命中受禁路径配置（{f_custom}）。")

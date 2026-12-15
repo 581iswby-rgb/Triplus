@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import find_agy_binary, find_codex_binary, load_config, resolve_telemetry_path
-from .security import escape_html_text, redact_sensitive
+from .security import escape_html_text, redact_sensitive, windows_subprocess_kwargs
 
 
 def _local_tz() -> dt.tzinfo:
@@ -87,11 +87,17 @@ def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
     if proc.poll() is not None:
         return
     try:
-        if os.name == "posix":
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True, encoding="utf-8", errors="replace",
+                timeout=5, check=False, **windows_subprocess_kwargs(),
+            )
+        elif os.name == "posix":
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         else:
             proc.terminate()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         try:
             proc.terminate()
         except OSError:
@@ -127,7 +133,8 @@ def fetch_antigravity_quota(
         proc = subprocess.run(
             [agy_bin, "usage", "--json"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(),
             timeout=timeout,
             check=False,
         )
@@ -224,7 +231,10 @@ def fetch_codex_quota(
         if os.name == "posix":
             popen_kwargs["start_new_session"] = True
 
-        proc = subprocess.Popen([codex_bin, "app-server", "--stdio"], **popen_kwargs)
+        proc = subprocess.Popen(
+            [codex_bin, "app-server", "--stdio"], encoding="utf-8", errors="replace",
+            **windows_subprocess_kwargs(), **popen_kwargs,
+        )
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
 
         stdout_q: queue.Queue[str | None] = queue.Queue()

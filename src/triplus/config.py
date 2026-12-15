@@ -60,6 +60,8 @@ def config_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
         return Path(xdg).expanduser() / "triplus"
+    if sys.platform == "win32" and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]).expanduser() / "triplus"
     return Path.home() / ".config" / "triplus"
 
 
@@ -69,6 +71,8 @@ def state_dir() -> Path:
     xdg = os.environ.get("XDG_STATE_HOME")
     if xdg:
         return Path(xdg).expanduser() / "triplus"
+    if sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        return Path(os.environ["LOCALAPPDATA"]).expanduser() / "triplus"
     return Path.home() / ".local" / "state" / "triplus"
 
 
@@ -143,8 +147,39 @@ def _first_executable(candidates: list[str | None]) -> str | None:
     return None
 
 
+def windows_powershell_path() -> Path:
+    root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    if not root.is_absolute():
+        root = Path(r"C:\Windows")
+    return root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+
+
+def _windows_binary(name: str, configured: str | None) -> str | None:
+    candidates = [os.environ.get(f"TRIPLUS_{name.upper()}_BIN"), configured]
+    for suffix in ("", ".exe", ".cmd", ".bat"):
+        found = shutil.which(name + suffix)
+        if found and Path(found).suffix.lower() in {".exe", ".cmd", ".bat"}:
+            candidates.append(found)
+    folders = []
+    if os.environ.get("LOCALAPPDATA"):
+        programs = Path(os.environ["LOCALAPPDATA"]) / "Programs"
+        apps = ("Antigravity", "Google Antigravity", "agy") if name == "agy" else ("Codex", "OpenAI/Codex")
+        for app in apps:
+            folders.extend((programs / app, programs / app / "bin", programs / app / "resources/app/bin"))
+    if os.environ.get("APPDATA"):
+        folders.append(Path(os.environ["APPDATA"]) / "npm")
+    folders.append(Path(os.environ.get("USERPROFILE") or Path.home()) / ".local/bin")
+    candidates.extend(str(folder / (name + ext)) for folder in folders for ext in (".exe", ".cmd", ".bat"))
+    for item in candidates:
+        if item and Path(item).expanduser().is_file():
+            return str(Path(item).expanduser().absolute())
+    return None
+
+
 def find_agy_binary(cfg: dict[str, Any] | None = None) -> str | None:
     cfg_bin = ((cfg or {}).get("binaries") or {}).get("agy")
+    if sys.platform == "win32":
+        return _windows_binary("agy", cfg_bin)
     candidates: list[str | None] = [
         os.environ.get("TRIPLUS_AGY_BIN"),
         cfg_bin,
@@ -170,6 +205,8 @@ def find_agy_binary(cfg: dict[str, Any] | None = None) -> str | None:
 
 def find_codex_binary(cfg: dict[str, Any] | None = None) -> str | None:
     cfg_bin = ((cfg or {}).get("binaries") or {}).get("codex")
+    if sys.platform == "win32":
+        return _windows_binary("codex", cfg_bin)
     candidates: list[str | None] = [
         os.environ.get("TRIPLUS_CODEX_BIN"),
         cfg_bin,

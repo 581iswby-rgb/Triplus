@@ -9,7 +9,7 @@ jobs:
   test-python:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -18,15 +18,117 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compile check
-        run: python3 -m compileall -q src tests
+        run: python -m compileall -q src tests
       - name: Run offline unit & security test suite
         env:
           PYTHONPATH: src
-        run: python3 -m unittest discover -s tests -v
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: Parse Windows scripts in Windows PowerShell 5.1 and PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $check = {
+            foreach ($path in 'scripts/install.ps1', 'scripts/uninstall.ps1', 'windows/TriplusHUD/TriplusHUD.ps1') {
+              $errors = $null
+              $tokens = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile(
+                (Resolve-Path $path).Path, [ref]$tokens, [ref]$errors)
+              if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+            }
+            Write-Host $PSVersionTable.PSVersion
+          }
+          foreach ($hostExe in 'powershell.exe', 'pwsh.exe') {
+            & $hostExe -NoProfile -NonInteractive -Command $check.ToString()
+            if ($LASTEXITCODE -ne 0) { throw "Parser failed in $hostExe" }
+          }
+      - name: Chinese subprocess output with Python UTF-8 mode disabled
+        if: runner.os == 'Windows'
+        env:
+          PYTHONUTF8: '0'
+          PYTHONPATH: src
+        run: python -W error::ResourceWarning -m unittest discover -s tests -p test_windows_compat.py -k utf8 -v
+      - name: Verify Windows installer ownership and idempotence
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP 'triplus-profile'
+          $env:APPDATA = Join-Path $env:USERPROFILE 'AppData\Roaming'
+          $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+          $manifest = Join-Path $env:LOCALAPPDATA 'triplus\install-manifest.json'
+          $config = Join-Path $env:APPDATA 'triplus\config.json'
+          $skills = Join-Path $env:USERPROFILE '.gemini\config\skills.json'
+          $link = Join-Path ([Environment]::GetFolderPath('Startup')) 'TriplusHUD.lnk'
+          if (Test-Path -LiteralPath $link) { throw 'Startup entry already exists' }
+          try {
+            .\scripts\install.ps1 -SkipPip
+            if (Test-Path -LiteralPath $link) { throw 'Unexpected auto-start' }
+            $hash = (Get-FileHash -LiteralPath $config).Hash
+            .\scripts\install.ps1 -SkipPip -AutoStart
+            .\scripts\install.ps1 -SkipPip -AutoStart
+            $record = Get-Content -Raw -Encoding UTF8 $manifest | ConvertFrom-Json
+            if ($record.startupShortcut -ne $link -or !(Test-Path $link)) { throw 'Missing shortcut' }
+            $data = Get-Content -Raw -Encoding UTF8 $skills | ConvertFrom-Json
+            if (@($data.entries).Count -ne 1) { throw 'Registration count mismatch' }
+          } finally {
+            .\scripts\uninstall.ps1
+          }
+          .\scripts\uninstall.ps1
+          if ((Test-Path $link) -or (Test-Path $manifest)) { throw 'Uninstall left tracked files' }
+          if ((Get-FileHash -LiteralPath $config).Hash -ne $hash) { throw 'Config changed' }
+          $data = Get-Content -Raw -Encoding UTF8 $skills | ConvertFrom-Json
+          if (@($data.entries).Count -ne 0) { throw 'Skill still registered' }
       - name: Verify editable package install & CLI entrypoint
         run: |
-          python3 -m pip install --no-deps -e .
+          python -m pip install --no-deps -e .
           triplus --version
+
+  windows-hud-offscreen-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: windows-hud-offscreen-smoke
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Drawing
+          $hud = 'windows/TriplusHUD/TriplusHUD.ps1'
+          $fixture = 'tests/fixtures/hud-snapshot.json'
+          powershell.exe -NoProfile -STA -File $hud -CheckOnly
+          if ($LASTEXITCODE -ne 0) { throw 'WPF initialization failed' }
+          foreach ($mode in 'Expanded','Compact') {
+            foreach ($theme in 'dark','light') {
+              $png = "previews/$mode-$theme.png"
+              $options = if ($mode -eq 'Compact') { @('-Compact','-Weekly') } else { @('-Expanded','-FiveHour') }
+              powershell.exe -NoProfile -STA -File $hud -DumpPreview $png -SnapshotJson $fixture -Theme $theme @options
+              if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $png)) { throw "Missing $png" }
+              $file = (Resolve-Path $png).Path
+              $bytes = [IO.File]::ReadAllBytes($file)
+              if ([BitConverter]::ToString($bytes,0,8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw "Invalid PNG $png" }
+              $image = [Drawing.Bitmap]::new($file)
+              try {
+                $expected = if ($mode -eq 'Compact') { '248x139' } else { '332x198' }
+                if ("$($image.Width)x$($image.Height)" -ne $expected) { throw "Incorrect dimensions $png" }
+                if ($image.GetPixel(20,20).A -eq 0) { throw "Empty preview $png" }
+                $color = if ($theme -eq 'dark') { '#527AB0' } else { '#2E4F7A' }
+                $blue = [Drawing.ColorTranslator]::FromHtml($color).ToArgb()
+                $found = $false
+                for ($y = 32; $y -lt 80; $y++) {
+                  for ($x = 40; $x -lt 90; $x++) {
+                    if ($image.GetPixel($x,$y).ToArgb() -eq $blue) { $found = $true; break }
+                  }
+                  if ($found) { break }
+                }
+                if (!$found) { throw "Missing outer arc $png" }
+              } finally { $image.Dispose() }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-hud-previews
+          path: previews/*.png
+          if-no-files-found: error
 
   build-macos-hud:
     runs-on: macos-latest
