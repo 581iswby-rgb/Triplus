@@ -142,12 +142,24 @@ class WindowsProcessTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["input"], PROMPT)
                 self.shim.write_text(r'node "%~dp0node_modules\mock\cli.js" %*', encoding="utf-8")
             self.shim.write_text("unknown %*", encoding="utf-8")
-            unsafe = self.root / "test&dir"
-            unsafe.mkdir()
-            run.reset_mock()
-            rc, _ = codex.run_codex_task(**kwargs, add_dirs=[unsafe])
-            self.assertEqual(rc, 2)
-            run.assert_not_called()
+            short_dir = self.root / "RUNNER~1"
+            short_dir.mkdir()
+            real_mkstemp = tempfile.mkstemp
+            with patch("triplus.codex.tempfile.mkstemp",
+                       side_effect=lambda **kw: real_mkstemp(dir=short_dir, **kw)):
+                run.reset_mock()
+                rc, result = codex.run_codex_task(**kwargs)
+                self.assertEqual(rc, 0, result)
+                argv = run.call_args.args[0]
+                self.assertEqual(Path(argv[argv.index("-o") + 1]).parent, short_dir.resolve())
+            for name in ("test&dir", "test%dir"):
+                with self.subTest(path=name):
+                    unsafe = self.root / name
+                    unsafe.mkdir()
+                    run.reset_mock()
+                    rc, _ = codex.run_codex_task(**kwargs, add_dirs=[unsafe])
+                    self.assertEqual(rc, 2)
+                    run.assert_not_called()
 
     def test_windows_taskkill_and_wait_fallback(self):
         proc = Mock(pid=1234)

@@ -288,7 +288,7 @@ def run_codex_task(
     try:
         fd, tmp_name = tempfile.mkstemp(prefix="triplus_codex_msg_", suffix=".txt")
         os.close(fd)
-        last_msg_path = Path(tmp_name)
+        last_msg_path = Path(tmp_name).resolve()
         try:
             os.chmod(last_msg_path, 0o600)
         except OSError:
@@ -343,7 +343,7 @@ def run_codex_task(
             else:
                 # cmd.exe can interpret metacharacters even with a list of args.
                 # Only the two fixed TOML assignments may contain quotes.
-                safe = re.compile(r'[\w .:/\\=-]+|(?:model_reasoning_effort|sandbox_mode)="[\w.-]+"')
+                safe = re.compile(r'[\w .:/\\=~-]+|(?:model_reasoning_effort|sandbox_mode)="[\w.-]+"')
                 if (not re.fullmatch(r"[\w][\w./:-]*", model)
                         or not all(safe.fullmatch(str(arg)) for arg in cmd)):
                     return 2, {"ok": False, "error": "安全拦截：Codex 批处理参数不安全，请使用原生 codex.exe。"}
