@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Build & local distribution artifacts
+build/
+dist/
+*.app/
+
+# macOS & OS artifacts
+.DS_Store
+*.swp
+*.tmp
+
+# Local user runtime data & secrets (never commit!)
+*.jsonl
+.env
+.env.*
+config.local.json

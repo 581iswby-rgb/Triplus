@@ -1,0 +1,196 @@
+"""Declarative configuration loader & portable binary discovery for Triplus."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "schema_version": "1.0",
+    "binaries": {
+        "agy": None,
+        "codex": None,
+    },
+    "reviewer": {
+        "models_by_effort": {
+            "low": "claude-opus-5-5-low",
+            "medium": "claude-opus-5-5-medium",
+            "high": "claude-opus-5-5-high",
+        },
+        "default_effort": "medium",
+        "timeout_seconds": 180,
+        "max_prompt_chars": 64000,
+    },
+    "executor": {
+        "high_difficulty_model": "gpt-6.3-astra",
+        "low_difficulty_model": "gpt-6.1-sol",
+        "allowed_models": {
+            "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+            "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+        },
+        "default_effort_by_model": {
+            "gpt-6.3-astra": "high",
+            "gpt-6.1-sol": "medium",
+        },
+        "default_sandbox": "workspace-write",
+        "timeout_seconds": 600,
+        "forbidden_paths": [],
+    },
+    "quota": {
+        "warn_threshold_pct": 20.0,
+        "critical_threshold_pct": 10.0,
+        "timeout_seconds": 20,
+    },
+    "telemetry": {
+        "enabled": True,
+        "max_entries": 500,
+        "path": None,
+    },
+}
+
+
+def config_dir() -> Path:
+    if os.environ.get("TRIPLUS_CONFIG_DIR"):
+        return Path(os.environ["TRIPLUS_CONFIG_DIR"]).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "triplus"
+    return Path.home() / ".config" / "triplus"
+
+
+def state_dir() -> Path:
+    if os.environ.get("TRIPLUS_STATE_DIR"):
+        return Path(os.environ["TRIPLUS_STATE_DIR"]).expanduser()
+    xdg = os.environ.get("XDG_STATE_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "triplus"
+    return Path.home() / ".local" / "state" / "triplus"
+
+
+def default_config_path() -> Path:
+    if os.environ.get("TRIPLUS_CONFIG"):
+        return Path(os.environ["TRIPLUS_CONFIG"]).expanduser()
+    return config_dir() / "config.json"
+
+
+def default_telemetry_path() -> Path:
+    return state_dir() / "runs.jsonl"
+
+
+def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            # Replace allowed_models verbatim if user explicitly defines it
+            if k == "allowed_models":
+                out[k] = copy.deepcopy(v)
+            else:
+                out[k] = _deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    """Load Triplus configuration merged over safe defaults."""
+    cfg_path = Path(path).expanduser() if path else default_config_path()
+    merged = copy.deepcopy(DEFAULT_CONFIG)
+    if cfg_path.is_file():
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"配置文件必须为 JSON 对象: {cfg_path}")
+        merged = _deep_merge(merged, raw)
+    return merged
+
+
+def write_default_config(path: str | Path | None = None, *, overwrite: bool = False) -> Path:
+    cfg_path = Path(path).expanduser() if path else default_config_path()
+    if cfg_path.exists() and not overwrite:
+        return cfg_path
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+    return cfg_path
+
+
+def resolve_telemetry_path(cfg: dict[str, Any], cli_override: str | None = None) -> Path | None:
+    if cli_override is not None:
+        return Path(cli_override).expanduser() if cli_override.strip() else None
+    tcfg = cfg.get("telemetry") or {}
+    if not tcfg.get("enabled", True):
+        return None
+    custom = tcfg.get("path")
+    if custom:
+        return Path(custom).expanduser()
+    return default_telemetry_path()
+
+
+def _first_executable(candidates: list[str | None]) -> str | None:
+    for item in candidates:
+        if not item:
+            continue
+        p = Path(item).expanduser()
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+    return None
+
+
+def find_agy_binary(cfg: dict[str, Any] | None = None) -> str | None:
+    cfg_bin = ((cfg or {}).get("binaries") or {}).get("agy")
+    candidates: list[str | None] = [
+        os.environ.get("TRIPLUS_AGY_BIN"),
+        cfg_bin,
+        shutil.which("agy"),
+    ]
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/Gemini.app/Contents/Helpers/agy",
+                str(Path.home() / "Applications/Gemini.app/Contents/Helpers/agy"),
+                "/Applications/Antigravity.app/Contents/Resources/app/bin/agy",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                str(Path.home() / ".local/bin/agy"),
+                "/usr/local/bin/agy",
+            ]
+        )
+    return _first_executable(candidates)
+
+
+def find_codex_binary(cfg: dict[str, Any] | None = None) -> str | None:
+    cfg_bin = ((cfg or {}).get("binaries") or {}).get("codex")
+    candidates: list[str | None] = [
+        os.environ.get("TRIPLUS_CODEX_BIN"),
+        cfg_bin,
+        shutil.which("codex"),
+    ]
+    if sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+                str(
+                    Path.home()
+                    / "Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+                ),
+                "/Applications/Codex.app/Contents/Resources/codex",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                str(Path.home() / ".local/bin/codex"),
+                "/usr/local/bin/codex",
+            ]
+        )
+    return _first_executable(candidates)

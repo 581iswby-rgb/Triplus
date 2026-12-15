@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Triplus Logo">
+  <g fill="none" stroke-linecap="round" transform="rotate(-90 64 64)">
+    <!-- Outer ring: Neon (Deep Slate Blue) -->
+    <circle cx="64" cy="64" r="46" stroke="#527AB0" stroke-opacity="0.22" stroke-width="9"/>
+    <circle cx="64" cy="64" r="46" stroke="#527AB0" stroke-width="9" stroke-dasharray="289.03" stroke-dashoffset="46.24"/>
+    <!-- Middle ring: Opus (Muted Steel Blue) -->
+    <circle cx="64" cy="64" r="33" stroke="#7A9EC7" stroke-opacity="0.22" stroke-width="9"/>
+    <circle cx="64" cy="64" r="33" stroke="#7A9EC7" stroke-width="9" stroke-dasharray="207.35" stroke-dashoffset="31.10"/>
+    <!-- Inner ring: Codex (Ice Mist Blue) -->
+    <circle cx="64" cy="64" r="20" stroke="#ADC7E0" stroke-opacity="0.22" stroke-width="9"/>
+    <circle cx="64" cy="64" r="20" stroke="#ADC7E0" stroke-width="9" stroke-dasharray="125.66" stroke-dashoffset="44.00"/>
+  </g>
+</svg>

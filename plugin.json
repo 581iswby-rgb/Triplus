@@ -1,0 +1,12 @@
+{
+  "name": "triplus",
+  "displayName": "Triplus",
+  "version": "1.0.0",
+  "description": "Three-tier AI orchestration (Opus direction/tone gate, Neon supervision & verification, Codex Plus workspace-write execution) with real-time concentric-ring quota dashboards.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show my Triplus concentric-ring quota dashboard across Antigravity and Codex",
+    "Use Triplus to review direction with Opus 5.5 and supervise Codex Plus to implement this feature",
+    "Run triplus doctor to verify my Antigravity, Codex CLI, and quota interfaces"
+  ]
+}

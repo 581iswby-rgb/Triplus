@@ -1,0 +1,1133 @@
+import AppKit
+import Combine
+import Darwin
+import Foundation
+import SwiftUI
+
+// MARK: - Data Models (matching `triplus quota --json`)
+
+struct QuotaSnapshot: Codable {
+    let schemaVersion: String
+    let collectedAtUtc: String
+    let collectedAtLocal: String
+    let compactBar: String
+    let antigravity: AntigravityPayload
+    let codex: CodexPayload
+    let routing: RoutingPayload
+    let recentRuns: [RecentRun]
+    let bucketDisclosure: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case collectedAtUtc = "collected_at_utc"
+        case collectedAtLocal = "collected_at_local"
+        case compactBar = "compact_bar"
+        case antigravity
+        case codex
+        case routing
+        case recentRuns = "recent_runs"
+        case bucketDisclosure = "bucket_disclosure"
+    }
+}
+
+struct WindowQuota: Codable {
+    let remainingPct: Double?
+    let usedPct: Double?
+    let resetIso: String?
+    let resetLocal: String?
+    let countdown: String?
+
+    enum CodingKeys: String, CodingKey {
+        case remainingPct = "remaining_pct"
+        case usedPct = "used_pct"
+        case resetIso = "reset_iso"
+        case resetLocal = "reset_local"
+        case countdown
+    }
+}
+
+struct AntigravityGroup: Codable {
+    let groupName: String?
+    let modelsNote: String?
+    let fiveHour: WindowQuota?
+    let weekly: WindowQuota?
+
+    enum CodingKeys: String, CodingKey {
+        case groupName = "group_name"
+        case modelsNote = "models_note"
+        case fiveHour = "five_hour"
+        case weekly
+    }
+}
+
+struct AntigravityPayload: Codable {
+    let ok: Bool
+    let error: String?
+    let gemini: AntigravityGroup?
+    let claude: AntigravityGroup?
+}
+
+struct CodexInfo: Codable {
+    let planType: String?
+    let ordinaryUsageAllowed: Bool?
+    let modelsNote: String?
+    let fiveHour: WindowQuota?
+    let weekly: WindowQuota?
+    let resetCreditsAvailable: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case planType = "plan_type"
+        case ordinaryUsageAllowed = "ordinary_usage_allowed"
+        case modelsNote = "models_note"
+        case fiveHour = "five_hour"
+        case weekly
+        case resetCreditsAvailable = "reset_credits_available"
+    }
+}
+
+struct CodexPayload: Codable {
+    let ok: Bool
+    let error: String?
+    let codex: CodexInfo?
+}
+
+struct AgentHealth: Codable {
+    let minRemainingPct: Double?
+    let health: String
+    let recommendedHighModel: String?
+    let recommendedPolicy: String?
+
+    enum CodingKeys: String, CodingKey {
+        case minRemainingPct = "min_remaining_pct"
+        case health
+        case recommendedHighModel = "recommended_high_model"
+        case recommendedPolicy = "recommended_policy"
+    }
+}
+
+struct RoutingAgents: Codable {
+    let neon: AgentHealth
+    let opus: AgentHealth
+    let codex: AgentHealth
+}
+
+struct RoutingPayload: Codable {
+    let overallStatus: String
+    let warnThresholdPct: Double
+    let criticalThresholdPct: Double
+    let agents: RoutingAgents
+    let advisories: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case overallStatus = "overall_status"
+        case warnThresholdPct = "warn_threshold_pct"
+        case criticalThresholdPct = "critical_threshold_pct"
+        case agents
+        case advisories
+    }
+}
+
+struct RecentRun: Codable, Identifiable {
+    var id: String { "\(ts ?? "")-\(role ?? "")-\(model ?? "")-\(durationS ?? 0)" }
+    let ts: String?
+    let role: String?
+    let model: String?
+    let effort: String?
+    let ok: Bool?
+    let durationS: Double?
+    let note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ts, role, model, effort, ok, note
+        case durationS = "duration_s"
+    }
+}
+
+enum QuotaWindowMode: String {
+    case fiveHour = "5h"
+    case weekly = "weekly"
+}
+
+// MARK: - Portable Runner Discovery & ViewModel
+
+final class TriplusStore: ObservableObject {
+    @Published var snapshot: QuotaSnapshot?
+    @Published var isLoading: Bool = false
+    @Published var lastError: String?
+    @Published var isPinned: Bool = true
+    @Published var isCompact: Bool = false
+    @Published var windowMode: QuotaWindowMode = .fiveHour
+    @Published var refreshIntervalMinutes: Int = 5
+
+    var onStatusBarUpdate: ((String) -> Void)?
+    var onTogglePin: ((Bool) -> Void)?
+    var onResizeRequested: ((Bool) -> Void)?
+    var onHideRequested: (() -> Void)?
+    var onQuitRequested: (() -> Void)?
+
+    private var timer: Timer?
+    private let processLock = NSLock()
+    private var activeProcess: Process?
+    private let subprocessTimeoutSeconds: TimeInterval = 25.0
+
+    init() {
+        let savedInterval = UserDefaults.standard.integer(forKey: "TriplusRefreshMinutes")
+        if savedInterval > 0 || UserDefaults.standard.object(forKey: "TriplusRefreshMinutes") != nil {
+            self.refreshIntervalMinutes = savedInterval
+        }
+        if UserDefaults.standard.object(forKey: "TriplusPinned") != nil {
+            self.isPinned = UserDefaults.standard.bool(forKey: "TriplusPinned")
+        }
+        if UserDefaults.standard.object(forKey: "TriplusCompact") != nil {
+            self.isCompact = UserDefaults.standard.bool(forKey: "TriplusCompact")
+        }
+        if let rawWin = UserDefaults.standard.string(forKey: "TriplusWindowMode"),
+           let parsed = QuotaWindowMode(rawValue: rawWin) {
+            self.windowMode = parsed
+        }
+    }
+
+    func startAutoRefresh() {
+        timer?.invalidate()
+        timer = nil
+        guard refreshIntervalMinutes > 0 else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(refreshIntervalMinutes * 60), repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    func setRefreshInterval(_ minutes: Int) {
+        refreshIntervalMinutes = minutes
+        UserDefaults.standard.set(minutes, forKey: "TriplusRefreshMinutes")
+        startAutoRefresh()
+    }
+
+    func setWindowMode(_ mode: QuotaWindowMode) {
+        windowMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "TriplusWindowMode")
+    }
+
+    func togglePin() {
+        isPinned.toggle()
+        UserDefaults.standard.set(isPinned, forKey: "TriplusPinned")
+        onTogglePin?(isPinned)
+    }
+
+    func toggleCompact() {
+        isCompact.toggle()
+        UserDefaults.standard.set(isCompact, forKey: "TriplusCompact")
+        onResizeRequested?(isCompact)
+    }
+
+    func cancelActiveProcess() {
+        processLock.lock()
+        let proc = activeProcess
+        activeProcess = nil
+        processLock.unlock()
+        guard let p = proc, p.isRunning else { return }
+        let pid = p.processIdentifier
+        p.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+            if p.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    private func resolvePythonBinary() -> String {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        var candidates: [String] = []
+        if let custom = env["TRIPLUS_PYTHON"], !custom.isEmpty {
+            candidates.append(custom)
+        }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ])
+        for c in candidates where fm.isExecutableFile(atPath: c) {
+            return c
+        }
+        return "/usr/bin/python3"
+    }
+
+    private func resolveInvocation() -> (executable: String, arguments: [String], extraPythonPath: String?) {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+
+        // 1. Explicit script/src override via environment
+        if let srcDir = env["TRIPLUS_SRC_DIR"], !srcDir.isEmpty,
+           fm.fileExists(atPath: (srcDir as NSString).appendingPathComponent("triplus/__main__.py")) {
+            return (resolvePythonBinary(), ["-m", "triplus", "quota", "--json"], srcDir)
+        }
+
+        // 2. Self-contained bundled pylib inside TriplusHUD.app/Contents/Resources/pylib
+        if let resPath = Bundle.main.resourcePath {
+            let bundledPyLib = (resPath as NSString).appendingPathComponent("pylib")
+            let marker = (bundledPyLib as NSString).appendingPathComponent("triplus/__main__.py")
+            if fm.fileExists(atPath: marker) {
+                return (resolvePythonBinary(), ["-m", "triplus", "quota", "--json"], bundledPyLib)
+            }
+        }
+
+        // 3. Installed `triplus` CLI on standard user/system paths
+        let home = NSHomeDirectory()
+        let cliCandidates = [
+            (home as NSString).appendingPathComponent(".local/bin/triplus"),
+            "/opt/homebrew/bin/triplus",
+            "/usr/local/bin/triplus",
+        ]
+        for cli in cliCandidates where fm.isExecutableFile(atPath: cli) {
+            return (cli, ["quota", "--json"], nil)
+        }
+
+        // 4. Fallback to python3 -m triplus
+        return (resolvePythonBinary(), ["-m", "triplus", "quota", "--json"], nil)
+    }
+
+    func refresh(completion: (() -> Void)? = nil) {
+        guard !isLoading else {
+            completion?()
+            return
+        }
+        DispatchQueue.main.async {
+            self.isLoading = true
+            self.lastError = nil
+            if self.snapshot == nil {
+                self.onStatusBarUpdate?("Triplus ⟳")
+            }
+        }
+
+        let invocation = resolveInvocation()
+        let timeoutSec = subprocessTimeoutSeconds
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: invocation.executable)
+            proc.arguments = invocation.arguments
+
+            var env = ProcessInfo.processInfo.environment
+            let home = NSHomeDirectory()
+            let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = (env["PATH"].map { $0 + ":" + extraPath }) ?? extraPath
+            if let pyPath = invocation.extraPythonPath {
+                if let existing = env["PYTHONPATH"], !existing.isEmpty {
+                    env["PYTHONPATH"] = pyPath + ":" + existing
+                } else {
+                    env["PYTHONPATH"] = pyPath
+                }
+            }
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            var outData = Data()
+            var errData = Data()
+            let readGroup = DispatchGroup()
+            var timedOut = false
+
+            let timeoutWork = DispatchWorkItem {
+                if proc.isRunning {
+                    timedOut = true
+                    let pid = proc.processIdentifier
+                    proc.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                        if proc.isRunning && pid > 0 {
+                            kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+
+            do {
+                self.processLock.lock()
+                self.activeProcess = proc
+                self.processLock.unlock()
+
+                try proc.run()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSec, execute: timeoutWork)
+
+                // Drain stdout and stderr concurrently to avoid pipe deadlocks
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    readGroup.leave()
+                }
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    readGroup.leave()
+                }
+
+                proc.waitUntilExit()
+                timeoutWork.cancel()
+                readGroup.wait()
+
+                self.processLock.lock()
+                if self.activeProcess === proc {
+                    self.activeProcess = nil
+                }
+                self.processLock.unlock()
+
+                if timedOut {
+                    DispatchQueue.main.async {
+                        self.isLoading = false
+                        self.lastError = "刷新超时（>\(Int(timeoutSec))s），请检查网络/代理后重试"
+                        self.onStatusBarUpdate?("Triplus ⚠")
+                        completion?()
+                    }
+                    return
+                }
+
+                let decoder = JSONDecoder()
+                if !outData.isEmpty, let decoded = try? decoder.decode(QuotaSnapshot.self, from: outData) {
+                    DispatchQueue.main.async {
+                        self.snapshot = decoded
+                        self.isLoading = false
+                        self.lastError = nil
+                        self.onStatusBarUpdate?(decoded.compactBar)
+                        completion?()
+                    }
+                } else {
+                    let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    DispatchQueue.main.async {
+                        self.isLoading = false
+                        self.lastError = (errStr?.isEmpty == false) ? errStr : "采集返回空结果（rc=\(proc.terminationStatus)）"
+                        self.onStatusBarUpdate?("Triplus ⚠")
+                        completion?()
+                    }
+                }
+            } catch {
+                timeoutWork.cancel()
+                self.processLock.lock()
+                if self.activeProcess === proc {
+                    self.activeProcess = nil
+                }
+                self.processLock.unlock()
+
+                DispatchQueue.main.async {
+                    self.isLoading = false
+                    self.lastError = "无法启动采集模块: \(error.localizedDescription)"
+                    self.onStatusBarUpdate?("Triplus ⚠")
+                    completion?()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Helpers & Concentric Rings
+
+struct VisualEffectBackground: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .behindWindow
+        view.state = .active
+        return view
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+struct RingItem {
+    let id: String
+    let name: String
+    let shortTag: String
+    let baseColor: Color
+    let activePct: Double?
+    let secondaryPct: Double?
+    let countdown: String?
+    let ok: Bool
+    let allowed: Bool
+}
+
+func fmtPctShort(_ pct: Double?) -> String {
+    guard let v = pct else { return "--" }
+    return "\(Int(v.rounded()))%"
+}
+
+func fmtPctPrecise(_ pct: Double?) -> String {
+    guard let v = pct else { return "--" }
+    if abs(v.rounded() - v) < 0.05 {
+        return "\(Int(v.rounded()))%"
+    }
+    return String(format: "%.1f%%", v)
+}
+
+func adaptiveColor(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat)) -> Color {
+    Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let rgb = isDark ? dark : light
+        return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1.0)
+    })
+}
+
+enum TriplusPalette {
+    // Low-saturation 3-depth slate blue (Outer -> Middle -> Inner)
+    static let neonBlue  = adaptiveColor(dark: (0.32, 0.48, 0.69), light: (0.18, 0.31, 0.48)) // #527AB0 / #2E4F7A
+    static let opusBlue  = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.32, 0.46, 0.65)) // #7A9EC7 / #5275A6
+    static let codexBlue = adaptiveColor(dark: (0.68, 0.78, 0.88), light: (0.49, 0.62, 0.77)) // #ADC7E0 / #7D9EC4
+
+    // Muted UI accents & alert tones
+    static let pinAccent = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.26, 0.42, 0.62))
+    static let chipBlue  = adaptiveColor(dark: (0.62, 0.74, 0.86), light: (0.29, 0.45, 0.64))
+    static let warning   = adaptiveColor(dark: (0.82, 0.62, 0.38), light: (0.72, 0.47, 0.18))
+    static let critical  = adaptiveColor(dark: (0.80, 0.42, 0.42), light: (0.72, 0.28, 0.28))
+}
+
+func effectiveRingColor(base: Color, pct: Double?, warn: Double, crit: Double, ok: Bool, allowed: Bool) -> Color {
+    if !ok || !allowed { return TriplusPalette.critical }
+    guard let v = pct else { return Color.secondary }
+    if v <= crit { return TriplusPalette.critical }
+    if v <= warn { return TriplusPalette.warning }
+    return base
+}
+
+struct ConcentricRingsView: View {
+    let items: [RingItem]
+    let centerLabel: String
+    let diameter: CGFloat
+    let strokeWidth: CGFloat
+    let gap: CGFloat
+    let warnPct: Double
+    let critPct: Double
+
+    var body: some View {
+        ZStack {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                let inset = CGFloat(idx) * (strokeWidth + gap)
+                let ringSize = max(16, diameter - inset * 2 - strokeWidth)
+                let color = effectiveRingColor(
+                    base: item.baseColor,
+                    pct: item.activePct,
+                    warn: warnPct,
+                    crit: critPct,
+                    ok: item.ok,
+                    allowed: item.allowed
+                )
+                let progress = item.ok ? max(0.0, min(1.0, (item.activePct ?? 0) / 100.0)) : 0.0
+
+                Circle()
+                    .stroke(color.opacity(0.18), lineWidth: strokeWidth)
+                    .frame(width: ringSize, height: ringSize)
+
+                if progress > 0.005 {
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(
+                            color,
+                            style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .frame(width: ringSize, height: ringSize)
+                }
+            }
+
+            Text(centerLabel)
+                .font(.system(size: diameter >= 100 ? 12 : 10, weight: .semibold, design: .monospaced))
+                .foregroundColor(.secondary)
+        }
+        .frame(width: diameter, height: diameter)
+    }
+}
+
+struct RingLegendRow: View {
+    let item: RingItem
+    let secondaryPrefix: String
+    let compact: Bool
+    let warnPct: Double
+    let critPct: Double
+
+    var body: some View {
+        let color = effectiveRingColor(
+            base: item.baseColor,
+            pct: item.activePct,
+            warn: warnPct,
+            crit: critPct,
+            ok: item.ok,
+            allowed: item.allowed
+        )
+
+        if compact {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(color)
+                    .frame(width: 7, height: 7)
+                Text(item.name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(item.ok ? fmtPctShort(item.activePct) : "离线")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundColor(item.ok ? .primary : TriplusPalette.critical)
+            }
+        } else {
+            HStack(alignment: .center, spacing: 8) {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(color)
+                    .frame(width: 4, height: 24)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(item.name)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                        Text(item.shortTag)
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    if item.ok {
+                        let meta: String = {
+                            var parts: [String] = []
+                            if let sec = item.secondaryPct {
+                                parts.append("\(secondaryPrefix) \(fmtPctShort(sec))")
+                            }
+                            if let cd = item.countdown, !cd.isEmpty {
+                                parts.append(cd)
+                            }
+                            return parts.isEmpty ? "满额" : parts.joined(separator: " · ")
+                        }()
+                        Text(meta)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("读取失败")
+                            .font(.system(size: 10))
+                            .foregroundColor(TriplusPalette.critical)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Text(item.ok ? fmtPctPrecise(item.activePct) : "--")
+                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(color)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+struct TriplusHUDView: View {
+    @ObservedObject var store: TriplusStore
+
+    private func buildItems(_ snap: QuotaSnapshot) -> [RingItem] {
+        let is5h = store.windowMode == .fiveHour
+        let g = snap.antigravity.gemini
+        let c = snap.antigravity.claude
+        let x = snap.codex.codex
+
+        let gAct = is5h ? g?.fiveHour : g?.weekly
+        let gSec = is5h ? g?.weekly : g?.fiveHour
+        let cAct = is5h ? c?.fiveHour : c?.weekly
+        let cSec = is5h ? c?.weekly : c?.fiveHour
+        let xAct = is5h ? x?.fiveHour : x?.weekly
+        let xSec = is5h ? x?.weekly : x?.fiveHour
+
+        return [
+            RingItem(
+                id: "neon",
+                name: "Neon",
+                shortTag: "监管",
+                baseColor: TriplusPalette.neonBlue,
+                activePct: gAct?.remainingPct,
+                secondaryPct: gSec?.remainingPct,
+                countdown: gAct?.countdown,
+                ok: snap.antigravity.ok,
+                allowed: true
+            ),
+            RingItem(
+                id: "opus",
+                name: "Opus",
+                shortTag: "审核",
+                baseColor: TriplusPalette.opusBlue,
+                activePct: cAct?.remainingPct,
+                secondaryPct: cSec?.remainingPct,
+                countdown: cAct?.countdown,
+                ok: snap.antigravity.ok,
+                allowed: true
+            ),
+            RingItem(
+                id: "codex",
+                name: "Codex",
+                shortTag: "执行",
+                baseColor: TriplusPalette.codexBlue,
+                activePct: xAct?.remainingPct,
+                secondaryPct: xSec?.remainingPct,
+                countdown: xAct?.countdown,
+                ok: snap.codex.ok,
+                allowed: x?.ordinaryUsageAllowed ?? true
+            ),
+        ]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: store.isCompact ? 4 : 6) {
+                if !store.isCompact {
+                    Text("Triplus")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .fixedSize()
+                } else {
+                    Circle()
+                        .fill(effectiveRingColor(
+                            base: TriplusPalette.opusBlue,
+                            pct: store.snapshot?.routing.agents.codex.minRemainingPct,
+                            warn: store.snapshot?.routing.warnThresholdPct ?? 20,
+                            crit: store.snapshot?.routing.criticalThresholdPct ?? 10,
+                            ok: (store.snapshot?.antigravity.ok ?? true) && (store.snapshot?.codex.ok ?? true),
+                            allowed: store.snapshot?.codex.codex?.ordinaryUsageAllowed ?? true
+                        ))
+                        .frame(width: 7, height: 7)
+                }
+
+                HStack(spacing: 2) {
+                    windowPill("5h", mode: .fiveHour)
+                    windowPill("周", mode: .weekly)
+                }
+                .padding(2)
+                .background(Color.primary.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .fixedSize()
+
+                Spacer(minLength: 4)
+
+                iconButton(
+                    symbol: store.isPinned ? "pin.fill" : "pin.slash",
+                    active: store.isPinned,
+                    help: store.isPinned ? "置顶浮窗（点击切普通层）" : "普通桌面层（点击切置顶）"
+                ) { store.togglePin() }
+
+                iconButton(
+                    symbol: store.isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
+                    active: false,
+                    help: store.isCompact ? "展开详情" : "精简模式"
+                ) { store.toggleCompact() }
+
+                Button(action: { store.refresh() }) {
+                    Group {
+                        if store.isLoading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .frame(width: 22, height: 20)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("刷新额度")
+
+                if !store.isCompact {
+                    Menu {
+                        Section("自动刷新") {
+                            Button(store.refreshIntervalMinutes == 1 ? "✓ 每 1 分钟" : "每 1 分钟") { store.setRefreshInterval(1) }
+                            Button(store.refreshIntervalMinutes == 5 ? "✓ 每 5 分钟" : "每 5 分钟") { store.setRefreshInterval(5) }
+                            Button(store.refreshIntervalMinutes == 15 ? "✓ 每 15 分钟" : "每 15 分钟") { store.setRefreshInterval(15) }
+                            Button(store.refreshIntervalMinutes == 0 ? "✓ 仅手动" : "仅手动") { store.setRefreshInterval(0) }
+                        }
+                        Divider()
+                        Button("收起到菜单栏") { store.onHideRequested?() }
+                        Button("退出 Triplus HUD") { store.onQuitRequested?() }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .frame(width: 22, height: 20)
+                            .background(Color.primary.opacity(0.06))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("设置")
+                }
+
+                iconButton(symbol: "xmark", active: false, help: "收起到菜单栏") {
+                    store.onHideRequested?()
+                }
+            }
+
+            if let snap = store.snapshot {
+                let items = buildItems(snap)
+                let warn = snap.routing.warnThresholdPct
+                let crit = snap.routing.criticalThresholdPct
+                let centerTxt = store.windowMode == .fiveHour ? "5h" : "周限"
+                let secPrefix = store.windowMode == .fiveHour ? "周" : "5h"
+
+                HStack(alignment: .center, spacing: store.isCompact ? 12 : 14) {
+                    ConcentricRingsView(
+                        items: items,
+                        centerLabel: centerTxt,
+                        diameter: store.isCompact ? 86 : 112,
+                        strokeWidth: store.isCompact ? 8 : 10,
+                        gap: store.isCompact ? 3.5 : 4.5,
+                        warnPct: warn,
+                        critPct: crit
+                    )
+
+                    VStack(alignment: .leading, spacing: store.isCompact ? 7 : 9) {
+                        ForEach(items, id: \.id) { item in
+                            RingLegendRow(
+                                item: item,
+                                secondaryPrefix: secPrefix,
+                                compact: store.isCompact,
+                                warnPct: warn,
+                                critPct: crit
+                            )
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if !store.isCompact {
+                    let rec = snap.routing.agents.codex.recommendedHighModel ?? "--"
+                    let shortRec = rec.replacingOccurrences(of: "gpt-", with: "")
+                    let credits = snap.codex.codex?.resetCreditsAvailable ?? 0
+
+                    HStack(spacing: 6) {
+                        Text("高难 \(shortRec)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.07))
+                            .clipShape(Capsule())
+
+                        if credits > 0 {
+                            Text("券×\(credits)")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundColor(TriplusPalette.chipBlue)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(TriplusPalette.chipBlue.opacity(0.15))
+                                .clipShape(Capsule())
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Text("\(shortTime(snap.collectedAtLocal)) · \(store.refreshIntervalMinutes > 0 ? "\(store.refreshIntervalMinutes)m" : "手动")")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.top, 2)
+                }
+            } else if let err = store.lastError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundColor(TriplusPalette.critical)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 70, alignment: .leading)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("读取实时额度…")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 84)
+            }
+        }
+        .padding(store.isCompact ? 11 : 13)
+        .frame(width: store.isCompact ? 248 : 332)
+        .background(VisualEffectBackground())
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder
+    private func windowPill(_ title: String, mode: QuotaWindowMode) -> some View {
+        let selected = store.windowMode == mode
+        Button(action: { store.setWindowMode(mode) }) {
+            Text(title)
+                .font(.system(size: 10, weight: selected ? .semibold : .regular, design: .monospaced))
+                .foregroundColor(selected ? .primary : .secondary)
+                .fixedSize()
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(selected ? Color.primary.opacity(0.14) : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func iconButton(symbol: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10.5, weight: symbol == "xmark" ? .semibold : .regular))
+                .foregroundColor(active ? TriplusPalette.pinAccent : .secondary)
+                .frame(width: 22, height: 20)
+                .background(active ? TriplusPalette.pinAccent.opacity(0.18) : Color.primary.opacity(0.06))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func shortTime(_ raw: String) -> String {
+        let parts = raw.split(separator: " ")
+        if parts.count >= 2 {
+            let hms = parts[1].split(separator: ":")
+            if hms.count >= 2 {
+                return "\(hms[0]):\(hms[1])"
+            }
+            return String(parts[1])
+        }
+        return raw
+    }
+}
+
+// MARK: - Floating Panel & AppDelegate
+
+final class FloatingHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let store = TriplusStore()
+    private var panel: FloatingHUDPanel!
+    private var statusItem: NSStatusItem!
+    private var hostingView: NSHostingView<TriplusHUDView>!
+    private var previewOutPath: String?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--dump-preview"), idx + 1 < args.count {
+            previewOutPath = args[idx + 1]
+        }
+        if args.contains("--compact") {
+            store.isCompact = true
+        } else if args.contains("--expanded") {
+            store.isCompact = false
+        }
+        if args.contains("--weekly") {
+            store.windowMode = .weekly
+        } else if args.contains("--5h") {
+            store.windowMode = .fiveHour
+        }
+
+        if previewOutPath == nil, let bundleID = Bundle.main.bundleIdentifier {
+            let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            if running.count > 1 {
+                DistributedNotificationCenter.default().post(
+                    name: Notification.Name("io.github.triplus.hud.show"),
+                    object: nil
+                )
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleShowNotification),
+            name: Notification.Name("io.github.triplus.hud.show"),
+            object: nil
+        )
+
+        setupPanel()
+        setupStatusBar()
+        bindStore()
+        store.startAutoRefresh()
+
+        store.refresh { [weak self] in
+            guard let self = self else { return }
+            self.resizePanelToFit(animated: false)
+            if let outPath = self.previewOutPath {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self.capturePreview(to: outPath)
+                    NSApp.terminate(nil)
+                }
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.cancelActiveProcess()
+    }
+
+    private func setupPanel() {
+        let rootView = TriplusHUDView(store: store)
+        hostingView = NSHostingView(rootView: rootView)
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+
+        let initialSize = NSSize(width: store.isCompact ? 248 : 332, height: store.isCompact ? 139 : 198)
+        let origin = defaultOrigin(for: initialSize)
+        panel = FloatingHUDPanel(
+            contentRect: NSRect(origin: origin, size: initialSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.delegate = self
+        panel.contentView = hostingView
+
+        applyWindowLevel(pinned: store.isPinned)
+        panel.orderFrontRegardless()
+    }
+
+    private func defaultOrigin(for size: NSSize) -> NSPoint {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "TriplusPosX") != nil && defaults.object(forKey: "TriplusPosY") != nil {
+            let saved = NSPoint(x: defaults.double(forKey: "TriplusPosX"), y: defaults.double(forKey: "TriplusPosY"))
+            if let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(saved) }) {
+                let vf = screen.visibleFrame
+                let clampedX = min(max(saved.x, vf.minX + 8), vf.maxX - size.width - 8)
+                let clampedY = min(max(saved.y, vf.minY + 8), vf.maxY - size.height - 8)
+                return NSPoint(x: clampedX, y: clampedY)
+            }
+        }
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            return NSPoint(x: vf.maxX - size.width - 20, y: vf.maxY - size.height - 20)
+        }
+        return NSPoint(x: 100, y: 100)
+    }
+
+    private func applyWindowLevel(pinned: Bool) {
+        if pinned {
+            panel.level = .floating
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        } else {
+            panel.level = .normal
+            panel.collectionBehavior = [.managed]
+        }
+    }
+
+    private func resizePanelToFit(animated: Bool) {
+        hostingView.layoutSubtreeIfNeeded()
+        let fitting = hostingView.fittingSize
+        guard fitting.width > 50, fitting.height > 50 else { return }
+        var frame = panel.frame
+        let topY = frame.maxY
+        let rightX = frame.maxX
+        frame.size = fitting
+        frame.origin.y = topY - fitting.height
+        frame.origin.x = rightX - fitting.width
+        panel.setFrame(frame, display: true, animate: animated)
+    }
+
+    private func setupStatusBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.title = "Triplus ⟳"
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.action = #selector(statusItemClicked(_:))
+            button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+    }
+
+    private func bindStore() {
+        store.onStatusBarUpdate = { [weak self] text in
+            self?.statusItem.button?.title = text
+        }
+        store.onTogglePin = { [weak self] pinned in
+            self?.applyWindowLevel(pinned: pinned)
+        }
+        store.onResizeRequested = { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                self?.resizePanelToFit(animated: true)
+            }
+        }
+        store.onHideRequested = { [weak self] in
+            self?.panel.orderOut(nil)
+        }
+        store.onQuitRequested = {
+            NSApp.terminate(nil)
+        }
+    }
+
+    @objc private func handleShowNotification() {
+        panel.orderFrontRegardless()
+        store.refresh()
+    }
+
+    @objc private func statusItemClicked(_ sender: AnyObject?) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            let menu = NSMenu()
+            menu.addItem(withTitle: panel.isVisible ? "隐藏浮窗" : "显示浮窗", action: #selector(togglePanelVisibility), keyEquivalent: "")
+            menu.addItem(withTitle: "立即刷新额度", action: #selector(triggerRefresh), keyEquivalent: "r")
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(withTitle: store.isPinned ? "切换为普通桌面层" : "切换为置顶浮窗", action: #selector(triggerTogglePin), keyEquivalent: "")
+            menu.addItem(NSMenuItem.separator())
+            menu.addItem(withTitle: "退出 Triplus HUD", action: #selector(triggerQuit), keyEquivalent: "q")
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else {
+            togglePanelVisibility()
+        }
+    }
+
+    @objc private func togglePanelVisibility() {
+        if panel.isVisible {
+            panel.orderOut(nil)
+        } else {
+            resizePanelToFit(animated: false)
+            panel.orderFrontRegardless()
+            store.refresh()
+        }
+    }
+
+    @objc private func triggerRefresh() {
+        store.refresh { [weak self] in
+            self?.resizePanelToFit(animated: false)
+        }
+    }
+
+    @objc private func triggerTogglePin() {
+        store.togglePin()
+    }
+
+    @objc private func triggerQuit() {
+        NSApp.terminate(nil)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        UserDefaults.standard.set(panel.frame.origin.x, forKey: "TriplusPosX")
+        UserDefaults.standard.set(panel.frame.origin.y, forKey: "TriplusPosY")
+    }
+
+    private func capturePreview(to path: String) {
+        resizePanelToFit(animated: false)
+        panel.displayIfNeeded()
+        guard let content = panel.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let bounds = content.bounds
+        guard let rep = content.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        content.cacheDisplay(in: bounds, to: rep)
+        if let pngData = rep.representation(using: .png, properties: [:]) {
+            try? pngData.write(to: URL(fileURLWithPath: path))
+        }
+    }
+}
+
+// MARK: - Main Entry
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

@@ -1,0 +1,330 @@
+"""Unified CLI entrypoint for Triplus (`triplus`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .codex import run_codex_task
+from .config import default_config_path, load_config, write_default_config
+from .doctor import format_doctor, run_doctor
+from .opus import ALLOWED_STAGES, run_opus_review
+from .quota import collect_snapshot, format_summary, render_html
+from .web import serve_dashboard
+
+
+def _repo_root() -> Path:
+    # Works both from source tree (`<repo>/src/triplus/cli.py`) and installed package
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "plugin.json").is_file() and (parent / "skills" / "triplus" / "SKILL.md").is_file():
+            return parent
+    return here.parent
+
+
+def _update_gemini_skills_json(skills_root: Path, *, remove: bool = False) -> Path:
+    cfg_path = Path.home() / ".gemini" / "config" / "skills.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {"entries": []}
+    if cfg_path.is_file():
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            raise ValueError(f"无法解析现有 {cfg_path}，请先手动修复 JSON 格式。")
+
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        entries = []
+
+    target_str = str(skills_root.resolve())
+    filtered = [
+        e
+        for e in entries
+        if not (
+            isinstance(e, dict)
+            and isinstance(e.get("path"), str)
+            and (Path(e["path"]).expanduser().resolve(strict=False) == Path(target_str) or "triplus" in e["path"].lower())
+        )
+    ]
+    if not remove:
+        filtered.append({"path": target_str})
+    data["entries"] = filtered
+
+    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return cfg_path
+
+
+def _cmd_quota(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    runs_override = Path(args.runs_file) if args.runs_file else None
+    snap = collect_snapshot(
+        cfg=cfg,
+        warn_threshold=args.warn_threshold,
+        crit_threshold=args.crit_threshold,
+        timeout=args.timeout,
+        runs_file=runs_override,
+    )
+    if args.html:
+        doc = render_html(snap, mode=args.html_mode)
+        if args.html == "-":
+            sys.stdout.write(doc)
+        else:
+            out_path = Path(args.html)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(doc, encoding="utf-8")
+
+    if args.compact_bar:
+        print(snap["compact_bar"])
+    elif args.json:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+    elif args.summary or not args.html:
+        print(format_summary(snap))
+    return 0 if (snap["antigravity"]["ok"] or snap["codex"]["ok"]) else 1
+
+
+def _cmd_opus(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.prompt_file:
+        brief = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        brief = sys.stdin.read()
+    elif args.prompt:
+        brief = args.prompt
+    else:
+        print(json.dumps({"ok": False, "error": "必须提供 --prompt、--prompt-file 或 stdin 内容"}, ensure_ascii=False))
+        return 2
+
+    context_text = Path(args.context_file).read_text(encoding="utf-8") if args.context_file else None
+    rc, result = run_opus_review(
+        prompt=brief,
+        stage=args.stage,
+        effort=args.effort,
+        context_text=context_text,
+        workdir=args.workdir,
+        conversation_id=args.conversation,
+        timeout=args.timeout,
+        cfg=cfg,
+        telemetry_override=args.telemetry_log,
+    )
+    encoded = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(encoded, encoding="utf-8")
+    print(encoded)
+    return rc
+
+
+def _cmd_codex(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.prompt_file:
+        prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        prompt_text = sys.stdin.read()
+    elif args.prompt:
+        prompt_text = args.prompt
+    else:
+        print(json.dumps({"ok": False, "error": "必须提供 --prompt、--prompt-file 或 stdin 内容"}, ensure_ascii=False))
+        return 2
+
+    rc, result = run_codex_task(
+        model=args.model,
+        effort=args.effort,
+        sandbox=args.sandbox,
+        allow_danger_full_access=args.allow_danger_full_access,
+        workdir=args.workdir,
+        add_dirs=args.add_dir,
+        prompt=prompt_text,
+        resume_thread_id=args.resume,
+        ephemeral=args.ephemeral,
+        timeout=args.timeout,
+        events_out=args.events_out,
+        cfg=cfg,
+        telemetry_override=args.telemetry_log,
+    )
+    encoded = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(encoded, encoding="utf-8")
+    print(encoded)
+    return rc
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    rep = run_doctor(probe_quota=not args.no_quota, cfg=cfg)
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor(rep))
+    return 0 if rep["ok"] else 1
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    return serve_dashboard(port=args.port, open_browser=not args.no_open)
+
+
+def _cmd_hud(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("原生浮窗 TriplusHUD.app 仅支持 macOS；其他平台请运行 `triplus dashboard` 打开本机同心圆环网页看板。")
+        return 1
+    root = _repo_root()
+    candidates = [
+        Path(os.environ["TRIPLUS_HUD_APP"]).expanduser() if os.environ.get("TRIPLUS_HUD_APP") else None,
+        root / "dist" / "TriplusHUD.app",
+        root.parent / "TriplusHUD.app",
+        Path.home() / "Applications" / "TriplusHUD.app",
+        Path("/Applications/TriplusHUD.app"),
+    ]
+    if args.build:
+        build_script = root / "macos" / "TriplusHUD" / "build_hud.sh"
+        if not build_script.is_file():
+            print(f"未找到构建脚本: {build_script}")
+            return 1
+        proc = subprocess.run(["bash", str(build_script)], check=False)
+        if proc.returncode != 0:
+            return proc.returncode
+        candidates.insert(0, root / "dist" / "TriplusHUD.app")
+
+    for c in candidates:
+        if c and c.is_dir():
+            subprocess.run(["open", str(c)], check=False)
+            print(f"已启动 TriplusHUD: {c}")
+            return 0
+    print("未找到已编译的 TriplusHUD.app，可运行 `triplus hud --build` 一键编译并启动。")
+    return 1
+
+
+def _cmd_config(args: argparse.Namespace) -> int:
+    if args.action == "init":
+        p = write_default_config(args.config, overwrite=args.force)
+        print(f"配置文件就绪: {p}")
+        return 0
+    cfg = load_config(args.config)
+    print(json.dumps({"path": str(default_config_path()), "config": cfg}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_install(args: argparse.Namespace) -> int:
+    root = _repo_root()
+    skills_dir = root / "skills"
+    if not (skills_dir / "triplus" / "SKILL.md").is_file():
+        print(f"未在 {skills_dir} 找到 triplus/SKILL.md，请在 Triplus 仓库内运行。")
+        return 1
+    cfg_path = _update_gemini_skills_json(skills_dir, remove=False)
+    print(f"已注册全局 Antigravity Skill 索引：{cfg_path} -> {skills_dir}")
+    if args.init_config:
+        c = write_default_config(overwrite=False)
+        print(f"已确保默认配置存在：{c}")
+    return 0
+
+
+def _cmd_uninstall(_args: argparse.Namespace) -> int:
+    root = _repo_root()
+    cfg_path = _update_gemini_skills_json(root / "skills", remove=True)
+    print(f"已从 {cfg_path} 移除 Triplus 索引条目。")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="triplus", description="Triplus 三方分层协同与实时额度平台 CLI")
+    parser.add_argument("--version", action="version", version=f"triplus {__version__}")
+    parser.add_argument("--config", help="自定义配置文件路径（默认 ~/.config/triplus/config.json）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # quota
+    p_q = sub.add_parser("quota", help="采集 Antigravity + Codex 实时剩余额度与同心圆环卡片")
+    p_q.add_argument("--json", action="store_true")
+    p_q.add_argument("--summary", action="store_true")
+    p_q.add_argument("--compact-bar", action="store_true")
+    p_q.add_argument("--html", metavar="PATH")
+    p_q.add_argument("--html-mode", choices=["inline", "standalone"], default="inline")
+    p_q.add_argument("--warn-threshold", type=float)
+    p_q.add_argument("--crit-threshold", type=float)
+    p_q.add_argument("--timeout", type=int)
+    p_q.add_argument("--runs-file")
+    p_q.set_defaults(func=_cmd_quota)
+
+    # opus
+    p_o = sub.add_parser("opus", help="调用 Claude Opus 5.5 只读方向与基调审核门禁")
+    p_o.add_argument("--stage", choices=ALLOWED_STAGES, default="kickoff")
+    p_o.add_argument("--effort", choices=["low", "medium", "high"])
+    p_o.add_argument("--prompt")
+    p_o.add_argument("--prompt-file")
+    p_o.add_argument("--context-file")
+    p_o.add_argument("--workdir")
+    p_o.add_argument("--conversation")
+    p_o.add_argument("--timeout", type=int)
+    p_o.add_argument("--telemetry-log")
+    p_o.add_argument("--out")
+    p_o.set_defaults(func=_cmd_opus)
+
+    # codex
+    p_c = sub.add_parser("codex", help="按白名单与安全沙箱派发/返工 Codex 执行任务")
+    p_c.add_argument("--model", required=True)
+    p_c.add_argument("--effort")
+    p_c.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"])
+    p_c.add_argument("--allow-danger-full-access", action="store_true")
+    p_c.add_argument("--workdir", required=True)
+    p_c.add_argument("--add-dir", action="append", default=[])
+    p_c.add_argument("--prompt")
+    p_c.add_argument("--prompt-file")
+    p_c.add_argument("--resume", metavar="THREAD_ID")
+    p_c.add_argument("--ephemeral", action="store_true")
+    p_c.add_argument("--timeout", type=int)
+    p_c.add_argument("--events-out")
+    p_c.add_argument("--telemetry-log")
+    p_c.add_argument("--out")
+    p_c.set_defaults(func=_cmd_codex)
+
+    # doctor
+    p_d = sub.add_parser("doctor", help="检查本机 CLI、登录态、配置、注册与额度接口健康")
+    p_d.add_argument("--json", action="store_true")
+    p_d.add_argument("--no-quota", action="store_true")
+    p_d.set_defaults(func=_cmd_doctor)
+
+    # dashboard
+    p_w = sub.add_parser("dashboard", help="启动跨平台本机回环（127.0.0.1）实时同心圆环网页看板")
+    p_w.add_argument("--port", type=int, default=8765)
+    p_w.add_argument("--no-open", action="store_true")
+    p_w.set_defaults(func=_cmd_dashboard)
+
+    # hud
+    p_h = sub.add_parser("hud", help="构建或启动原生 macOS 桌面浮窗 TriplusHUD.app")
+    p_h.add_argument("--build", action="store_true", help="先编译再启动")
+    p_h.set_defaults(func=_cmd_hud)
+
+    # config
+    p_cfg = sub.add_parser("config", help="初始化或查看 Triplus 配置")
+    p_cfg.add_argument("action", choices=["init", "show"], default="show", nargs="?")
+    p_cfg.add_argument("--force", action="store_true")
+    p_cfg.set_defaults(func=_cmd_config)
+
+    # install / uninstall
+    p_in = sub.add_parser("install", help="向 ~/.gemini/config/skills.json 注册本仓库的 Triplus Skill")
+    p_in.add_argument("--init-config", action="store_true")
+    p_in.set_defaults(func=_cmd_install)
+
+    p_un = sub.add_parser("uninstall", help="从 ~/.gemini/config/skills.json 移除 Triplus 索引")
+    p_un.set_defaults(func=_cmd_uninstall)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

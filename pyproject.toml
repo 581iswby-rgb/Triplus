@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triplus"
+version = "1.0.0"
+description = "Three-tier AI orchestration (Opus reviewer + Neon supervisor + Codex Plus executor) with real-time concentric-ring quota dashboards for Antigravity."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["antigravity", "codex", "ai-agent", "orchestration", "quota-dashboard", "skill", "plugin"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Repository = "https://github.com/581iswby-rgb/Triplus"
+Issues = "https://github.com/581iswby-rgb/Triplus/issues"
+
+[project.scripts]
+triplus = "triplus.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

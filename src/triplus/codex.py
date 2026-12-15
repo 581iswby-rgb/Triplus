@@ -1,0 +1,403 @@
+"""Hardened Codex Plus execution & supervision wrapper for Triplus.
+
+Security & performance guarantees:
+- Enforces configurable model allowlist (default locked to `gpt-6.3-astra` & `gpt-6.1-sol`).
+- Enforces `workspace-write` sandbox by default (blocks `danger-full-access` without explicit opt-in).
+- Resolves symlinks and blocks system & credential directories on both `--workdir` and `--add-dir`.
+- Validates `--resume` thread IDs to block CLI flag injection.
+- Two-stage fast directory snapshot (metadata pass + targeted SHA-256) avoids stalling on large repos.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import find_codex_binary, load_config, resolve_telemetry_path
+from .security import append_jsonl_locked, validate_safe_id, validate_workdir_path
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox"}
+SKIP_FILES = {".DS_Store"}
+MAX_SNAPSHOT_FILES = 30000
+MAX_HASH_BYTES = 10 * 1024 * 1024
+
+
+def _sha256_file(fpath: Path) -> str:
+    h = hashlib.sha256()
+    with fpath.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def snapshot_metadata(root: Path) -> tuple[dict[str, tuple[int, int, str]], bool]:
+    """Fast first-pass manifest: {relpath: (size, mtime_ns, kind_or_link_target)}."""
+    manifest: dict[str, tuple[int, int, str]] = {}
+    capped = False
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for fname in sorted(filenames):
+            if fname in SKIP_FILES:
+                continue
+            if len(manifest) >= MAX_SNAPSHOT_FILES:
+                capped = True
+                return manifest, capped
+            fpath = Path(dirpath) / fname
+            rel = str(fpath.relative_to(root))
+            try:
+                st = fpath.lstat()
+                if os.path.islink(fpath):
+                    manifest[rel] = (st.st_size, st.st_mtime_ns, f"symlink:{os.readlink(fpath)}")
+                else:
+                    manifest[rel] = (st.st_size, st.st_mtime_ns, "file")
+            except OSError:
+                continue
+    return manifest, capped
+
+
+def _hash_small_tree(root: Path, meta: dict[str, tuple[int, int, str]]) -> dict[str, str]:
+    """Optional pre-hash for small repos (<= 500 files, total <= 32MB) to catch same-size same-mtime edits."""
+    if len(meta) > 500:
+        return {}
+    total_bytes = sum(sz for sz, _, kind in meta.values() if kind == "file")
+    if total_bytes > 32 * 1024 * 1024:
+        return {}
+    hashes: dict[str, str] = {}
+    for rel, (sz, _, kind) in meta.items():
+        if kind == "file" and sz <= MAX_HASH_BYTES:
+            try:
+                hashes[rel] = _sha256_file(root / rel)
+            except OSError:
+                continue
+    return hashes
+
+
+def diff_snapshots(
+    root: Path,
+    before_meta: dict[str, tuple[int, int, str]],
+    before_hashes: dict[str, str],
+    after_meta: dict[str, tuple[int, int, str]],
+) -> dict[str, list[str]]:
+    b_keys = set(before_meta.keys())
+    a_keys = set(after_meta.keys())
+    added = sorted(a_keys - b_keys)
+    deleted = sorted(b_keys - a_keys)
+    modified: list[str] = []
+
+    for k in sorted(a_keys & b_keys):
+        b_sz, b_mt, b_kind = before_meta[k]
+        a_sz, a_mt, a_kind = after_meta[k]
+        if b_kind != a_kind or b_sz != a_sz:
+            modified.append(k)
+            continue
+        if b_kind == "file":
+            if k in before_hashes and a_sz <= MAX_HASH_BYTES:
+                try:
+                    if _sha256_file(root / k) != before_hashes[k]:
+                        modified.append(k)
+                except OSError:
+                    if b_mt != a_mt:
+                        modified.append(k)
+            elif b_mt != a_mt:
+                modified.append(k)
+
+    return {"added": added, "modified": modified, "deleted": deleted}
+
+
+def git_summary(workdir: Path) -> dict[str, Any] | None:
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if inside.returncode != 0 or inside.stdout.strip() != "true":
+            return None
+        status = subprocess.run(
+            ["git", "-C", str(workdir), "status", "--short"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        stat = subprocess.run(
+            ["git", "-C", str(workdir), "diff", "--stat"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return {
+            "status_short": [ln for ln in status.stdout.splitlines() if ln.strip()],
+            "diff_stat": [ln for ln in stat.stdout.splitlines() if ln.strip()],
+        }
+    except Exception:
+        return None
+
+
+def parse_events(raw_stdout: str) -> dict[str, Any]:
+    thread_id: str | None = None
+    usage: dict[str, Any] | None = None
+    errors: list[str] = []
+    event_count = 0
+
+    for line in raw_stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        event_count += 1
+        etype = ev.get("type")
+        if etype == "thread.started" and ev.get("thread_id"):
+            thread_id = str(ev["thread_id"])
+        elif etype == "turn.completed" and isinstance(ev.get("usage"), dict):
+            usage = ev["usage"]
+        elif etype in ("error", "turn.failed"):
+            msg = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
+            errors.append(str(msg))
+
+    return {
+        "thread_id": thread_id,
+        "usage": usage,
+        "errors": errors,
+        "event_count": event_count,
+    }
+
+
+def run_codex_task(
+    *,
+    model: str,
+    workdir: str | Path,
+    prompt: str,
+    effort: str | None = None,
+    sandbox: str | None = None,
+    allow_danger_full_access: bool = False,
+    add_dirs: list[str | Path] | None = None,
+    resume_thread_id: str | None = None,
+    ephemeral: bool = False,
+    timeout: int | None = None,
+    events_out: str | Path | None = None,
+    cfg: dict[str, Any] | None = None,
+    telemetry_override: str | None = None,
+    codex_bin: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    loaded = cfg if cfg is not None else load_config()
+    ecfg = loaded.get("executor") or {}
+    allowed_models: dict[str, list[str]] = ecfg.get("allowed_models") or {
+        "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+        "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+    }
+    default_efforts: dict[str, str] = ecfg.get("default_effort_by_model") or {
+        "gpt-6.3-astra": "high",
+        "gpt-6.1-sol": "medium",
+    }
+    extra_forbidden = ecfg.get("forbidden_paths") or []
+
+    # 1. Model allowlist check
+    if model not in allowed_models:
+        return 2, {
+            "ok": False,
+            "error": f"策略拦截：模型 '{model}' 不在当前配置白名单内。允许的模型: {sorted(allowed_models.keys())}",
+        }
+
+    chosen_effort = effort or default_efforts.get(model, "medium")
+    if chosen_effort not in set(allowed_models[model]):
+        return 2, {
+            "ok": False,
+            "error": f"无效的 effort '{chosen_effort}'（{model} 支持: {sorted(allowed_models[model])}）",
+        }
+
+    # 2. Sandbox check
+    chosen_sandbox = sandbox or str(ecfg.get("default_sandbox", "workspace-write"))
+    if chosen_sandbox not in ("read-only", "workspace-write", "danger-full-access"):
+        return 2, {"ok": False, "error": f"无效的 sandbox '{chosen_sandbox}'"}
+    if chosen_sandbox == "danger-full-access" and not allow_danger_full_access:
+        return 2, {
+            "ok": False,
+            "error": "安全拦截：禁止默认使用 danger-full-access。如确需高权限跨目录执行，须经人工审批并显式传入 --allow-danger-full-access。",
+        }
+
+    # 3. Workdir & add-dir boundary check (with symlink resolution & sensitive directory blocklist)
+    try:
+        resolved_wd = validate_workdir_path(workdir, extra_forbidden=extra_forbidden)
+    except ValueError as exc:
+        return 2, {"ok": False, "error": str(exc)}
+
+    resolved_add_dirs: list[Path] = []
+    for extra in add_dirs or []:
+        try:
+            resolved_add_dirs.append(validate_workdir_path(extra, extra_forbidden=extra_forbidden))
+        except ValueError as exc:
+            return 2, {"ok": False, "error": f"--add-dir 校验失败: {exc}"}
+
+    # 4. Validate resume thread_id
+    if resume_thread_id is not None:
+        try:
+            resume_thread_id = validate_safe_id(resume_thread_id, "thread_id")
+        except ValueError as exc:
+            return 2, {"ok": False, "error": str(exc)}
+
+    resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
+    if not resolved_codex:
+        return 1, {"ok": False, "error": "未找到 Codex CLI 可执行文件"}
+
+    eff_timeout = int(timeout if timeout is not None else ecfg.get("timeout_seconds", 600))
+
+    # 5. Fast two-stage pre-run snapshot
+    before_meta, before_capped = snapshot_metadata(resolved_wd)
+    before_hashes = _hash_small_tree(resolved_wd, before_meta)
+
+    last_msg_path: Path | None = None
+    started = time.monotonic()
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="triplus_codex_msg_", suffix=".txt")
+        os.close(fd)
+        last_msg_path = Path(tmp_name)
+        try:
+            os.chmod(last_msg_path, 0o600)
+        except OSError:
+            pass
+
+        if resume_thread_id:
+            cmd = [
+                resolved_codex,
+                "exec",
+                "resume",
+                "-m",
+                model,
+                "-c",
+                f'model_reasoning_effort="{chosen_effort}"',
+                "-c",
+                f'sandbox_mode="{chosen_sandbox}"',
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                str(last_msg_path),
+            ]
+            if ephemeral:
+                cmd.append("--ephemeral")
+            cmd.extend(["--", resume_thread_id, "-"])
+        else:
+            cmd = [
+                resolved_codex,
+                "exec",
+                "-m",
+                model,
+                "-c",
+                f'model_reasoning_effort="{chosen_effort}"',
+                "-s",
+                chosen_sandbox,
+                "-C",
+                str(resolved_wd),
+                "--skip-git-repo-check",
+                "--json",
+                "-o",
+                str(last_msg_path),
+            ]
+            for extra_dir in resolved_add_dirs:
+                cmd.extend(["--add-dir", str(extra_dir)])
+            if ephemeral:
+                cmd.append("--ephemeral")
+            cmd.append("-")
+
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            cwd=str(resolved_wd),
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            check=False,
+        )
+        duration = round(time.monotonic() - started, 2)
+        last_message = last_msg_path.read_text(encoding="utf-8").strip() if last_msg_path.exists() else ""
+    except subprocess.TimeoutExpired:
+        duration = round(time.monotonic() - started, 2)
+        after_meta, _ = snapshot_metadata(resolved_wd)
+        changes = diff_snapshots(resolved_wd, before_meta, before_hashes, after_meta)
+        return 1, {
+            "ok": False,
+            "error": f"Codex 执行超时（>{eff_timeout}s）",
+            "model": model,
+            "effort": chosen_effort,
+            "sandbox": chosen_sandbox,
+            "workdir": str(resolved_wd),
+            "duration_seconds": duration,
+            "file_changes": changes,
+        }
+    finally:
+        if last_msg_path and last_msg_path.exists():
+            try:
+                last_msg_path.unlink()
+            except OSError:
+                pass
+
+    if events_out:
+        ep = Path(events_out)
+        ep.parent.mkdir(parents=True, exist_ok=True)
+        ep.write_text(proc.stdout, encoding="utf-8")
+
+    after_meta, after_capped = snapshot_metadata(resolved_wd)
+    changes = diff_snapshots(resolved_wd, before_meta, before_hashes, after_meta)
+    ev_info = parse_events(proc.stdout)
+    stderr_lines = [ln for ln in (proc.stderr or "").splitlines() if ln.strip()]
+
+    warnings: list[str] = []
+    if before_capped or after_capped:
+        warnings.append(f"工作目录文件数超过 {MAX_SNAPSHOT_FILES}，文件快照已截断，请以 git status 为准。")
+    if chosen_sandbox == "read-only" and (changes["added"] or changes["modified"] or changes["deleted"]):
+        warnings.append("告警：read-only 模式下检测到工作目录文件变化，请立即人工核查！")
+
+    ok = proc.returncode == 0 and not ev_info["errors"]
+    result: dict[str, Any] = {
+        "ok": ok,
+        "exit_code": proc.returncode,
+        "mode": "resume" if resume_thread_id else "exec",
+        "model": model,
+        "effort": chosen_effort,
+        "sandbox": chosen_sandbox,
+        "workdir": str(resolved_wd),
+        "thread_id": ev_info["thread_id"] or resume_thread_id,
+        "duration_seconds": duration,
+        "usage": ev_info["usage"],
+        "last_message": last_message,
+        "file_changes": changes,
+        "git": git_summary(resolved_wd),
+        "event_count": ev_info["event_count"],
+        "errors": ev_info["errors"],
+        "warnings": warnings,
+        "stderr_tail": stderr_lines[-15:],
+    }
+
+    t_path = resolve_telemetry_path(loaded, telemetry_override)
+    if t_path is not None:
+        max_entries = int((loaded.get("telemetry") or {}).get("max_entries", 500))
+        append_jsonl_locked(
+            t_path,
+            {
+                "ts": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+                "role": "codex-executor",
+                "model": model,
+                "effort": chosen_effort,
+                "sandbox": chosen_sandbox,
+                "ok": ok,
+                "duration_seconds": duration,
+                "thread_id": result["thread_id"],
+                "summary": f"+{len(changes['added'])} ~{len(changes['modified'])} -{len(changes['deleted'])}",
+            },
+            max_entries=max_entries,
+        )
+
+    return (0 if ok else 1), result
