@@ -59,7 +59,11 @@ jobs:
           $manifest = Join-Path $env:LOCALAPPDATA 'triplus\install-manifest.json'
           $config = Join-Path $env:APPDATA 'triplus\config.json'
           $skills = Join-Path $env:USERPROFILE '.gemini\config\skills.json'
-          $link = Join-Path ([Environment]::GetFolderPath('Startup')) 'TriplusHUD.lnk'
+          $startup = [Environment]::GetFolderPath('Startup')
+          if ([string]::IsNullOrWhiteSpace($startup) -and $env:APPDATA) {
+              $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+          }
+          $link = if (-not [string]::IsNullOrWhiteSpace($startup)) { Join-Path $startup 'TriplusHUD.lnk' } else { $null }
           if (Test-Path -LiteralPath $link) { throw 'Startup entry already exists' }
           try {
             .\scripts\install.ps1 -SkipPip

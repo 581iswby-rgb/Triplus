@@ -3,14 +3,20 @@ param([switch]$SkipPip, [switch]$AutoStart)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $root 'src'
+if (-not $env:LOCALAPPDATA) {
+    $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+}
 $state = Join-Path $env:LOCALAPPDATA 'triplus'
 $manifest = Join-Path $state 'install-manifest.json'
 $startup = [Environment]::GetFolderPath('Startup')
-$link = Join-Path $startup 'TriplusHUD.lnk'
+if ([string]::IsNullOrWhiteSpace($startup) -and $env:APPDATA) {
+    $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+}
+$link = if (-not [string]::IsNullOrWhiteSpace($startup)) { Join-Path $startup 'TriplusHUD.lnk' } else { $null }
 $owned = $null
 if (Test-Path -LiteralPath $manifest) {
     $previous = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($previous.startupShortcut -eq $link) { $owned = $link }
+    if ($previous.startupShortcut -and $link -and ($previous.startupShortcut -eq $link)) { $owned = $link }
 }
 
 # IShellLinkW creates a native shortcut without a script host.
@@ -72,6 +78,10 @@ try {
 
     [void][IO.Directory]::CreateDirectory($state)
     if ($AutoStart) {
+        if ([string]::IsNullOrWhiteSpace($startup) -or -not $link) {
+            throw '无法定位当前用户的 Startup 启动目录。'
+        }
+        [void][IO.Directory]::CreateDirectory($startup)
         if ((Test-Path -LiteralPath $link) -and -not $owned) {
             throw '同名启动快捷方式不在安装清单中，已保留。'
         }
