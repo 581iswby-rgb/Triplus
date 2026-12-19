@@ -2,11 +2,11 @@
   "name": "triplus",
   "displayName": "Triplus",
   "version": "1.0.0",
-  "description": "Three-tier AI orchestration (Opus direction/tone gate, Neon supervision & verification, Codex Plus workspace-write execution) with real-time concentric-ring quota dashboards.",
+  "description": "Three-family AI orchestration across all available Gemini (4 Neon default, 4 Carbon for writing), Claude (Opus/Sonnet 5.5), and Codex models (6.2 series downweighted) with dynamic effort routing and real-time concentric-ring quota dashboards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Show my Triplus concentric-ring quota dashboard across Antigravity and Codex",
-    "Use Triplus to review direction with Opus 5.5 and supervise Codex Plus to implement this feature",
+    "Run triplus route to pick the best Gemini, Claude, and Codex models and reasoning effort for this task",
     "Run triplus doctor to verify my Antigravity, Codex CLI, and quota interfaces"
   ]
 }

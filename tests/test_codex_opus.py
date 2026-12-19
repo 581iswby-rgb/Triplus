@@ -32,7 +32,7 @@ class CodexAndOpusTests(unittest.TestCase):
             work = Path(td).resolve() / "proj"
             work.mkdir()
 
-            rc, out = run_codex_task(model="gpt-6.2-sol", workdir=work, prompt="hi", telemetry_override="")
+            rc, out = run_codex_task(model="gpt-9.9-unknown", workdir=work, prompt="hi", telemetry_override="")
             self.assertEqual(rc, 2)
             self.assertIn("白名单", out["error"])
 

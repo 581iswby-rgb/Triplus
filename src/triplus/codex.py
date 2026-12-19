@@ -1,7 +1,7 @@
 """Hardened Codex Plus execution & supervision wrapper for Triplus.
 
 Security & performance guarantees:
-- Enforces configurable model allowlist (default locked to `gpt-6.3-astra` & `gpt-6.1-sol`).
+- Enforces configurable Codex model allowlist (all visible Codex models, with `gpt-6.2-*` downweighted by default).
 - Enforces `workspace-write` sandbox by default (blocks `danger-full-access` without explicit opt-in).
 - Resolves symlinks and blocks system & credential directories on both `--workdir` and `--add-dir`.
 - Validates `--resume` thread IDs to block CLI flag injection.
@@ -21,7 +21,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import find_codex_binary, load_config, resolve_telemetry_path
+from .config import DEFAULT_CONFIG, find_codex_binary, load_config, resolve_telemetry_path
+from .routing import is_codex_downweighted
 from .security import (
     append_jsonl_locked,
     is_reparse_point,
@@ -219,15 +220,10 @@ def run_codex_task(
 ) -> tuple[int, dict[str, Any]]:
     loaded = cfg if cfg is not None else load_config()
     ecfg = loaded.get("executor") or {}
-    allowed_models: dict[str, list[str]] = ecfg.get("allowed_models") or {
-        "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
-        "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
-    }
-    default_efforts: dict[str, str] = ecfg.get("default_effort_by_model") or {
-        "gpt-6.3-astra": "high",
-        "gpt-6.1-sol": "medium",
-    }
+    allowed_models: dict[str, list[str]] = ecfg.get("allowed_models") or DEFAULT_CONFIG["executor"]["allowed_models"]
+    default_efforts: dict[str, str] = ecfg.get("default_effort_by_model") or DEFAULT_CONFIG["executor"]["default_effort_by_model"]
     extra_forbidden = ecfg.get("forbidden_paths") or []
+    downweighted, model_weight = is_codex_downweighted(model, loaded)
 
     # 1. Model allowlist check
     if model not in allowed_models:
@@ -392,6 +388,12 @@ def run_codex_task(
     stderr_lines = [ln for ln in (proc.stderr or "").splitlines() if ln.strip()]
 
     warnings: list[str] = []
+    if downweighted:
+        warnings.append(
+            f"提示：模型 '{model}' 在当前偏好中已调低权重（weight={model_weight}），"
+            f"常规任务建议优先使用 {ecfg.get('high_difficulty_model', 'gpt-6.3-astra')} / "
+            f"{ecfg.get('low_difficulty_model', 'gpt-6.1-sol')}。"
+        )
     if before_capped or after_capped:
         warnings.append(f"工作目录文件数超过 {MAX_SNAPSHOT_FILES}，文件快照已截断，请以 git status 为准。")
     if chosen_sandbox == "read-only" and (changes["added"] or changes["modified"] or changes["deleted"]):

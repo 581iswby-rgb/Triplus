@@ -2,7 +2,7 @@
 
 > **Three-tier AI orchestration & real-time concentric-ring quota observability for Antigravity + Codex.**
 
-Triplus bridges **Antigravity** (Claude Opus 5.5 + Gemini 4 Neon) and local **Codex Plus CLI** (`gpt-6.3-astra` / `gpt-6.1-sol`) into one disciplined, quota-aware engineering workflow — packaged simultaneously as an **Antigravity Plugin/Skill**, a **zero-dependency Python CLI**, a **cross-platform loopback web dashboard**, a **self-contained native macOS floating HUD**, and a **Windows WPF floating HUD + tray icon**.
+Triplus bridges **Antigravity** (all available **Gemini** & **Claude** models) and local **Codex Plus CLI** (all visible models with weighted preferences) into one disciplined, quota-aware engineering workflow — packaged simultaneously as an **Antigravity Plugin/Skill**, a **zero-dependency Python CLI**, a **cross-platform loopback web dashboard**, a **self-contained native macOS desktop widget / HUD**, and a **Windows WPF floating HUD + tray icon**.
 
 ---
 
@@ -20,13 +20,15 @@ flowchart LR
     Q --> HUD["Concentric-Ring Dashboards\n(In-Chat / Web / macOS & Windows HUD)"]
 ```
 
-### Adaptive 3-Tier Routing
+### Adaptive 3-Family Routing & Dynamic Effort Assessment
 
-| Tier | Typical Tasks | Opus 5.5 Gate | Codex Execution Model | Sandbox |
-|---|---|---|---|---|
-| **T1 Routine** | Small single-file edits, minor fixes, quick scripts | Skipped | `gpt-6.1-sol` (`low` / `medium`) | `workspace-write` |
-| **T2 Engineering** | Multi-file features, refactors, data pipelines, technical docs | Kickoff gate (`medium`) | `gpt-6.3-astra` (`medium` / `high`), auto-suggests `gpt-6.1-sol` when Codex quota `< 20%` | `workspace-write` |
-| **T3 Architecture / High-Risk** | Architecture design, research reproduction, major/external deliverables | Kickoff + Final sign-off (`high`) | `gpt-6.3-astra` (`high` / `xhigh`) | `workspace-write` |
+All visible models across **Gemini**, **Claude**, and **Codex** are evaluated together with real-time quotas and task complexity (`triplus route`):
+
+| Family | Included Visible Models | Preference & Weighting | Effort Assessment |
+|---|---|---|---|
+| **Gemini** *(Antigravity Gemini bucket)* | `4 Neon`, `4 Carbon`, `Helium`, `4 Hydrogen`, `Orchestrator (Neon/Carbon)` | Default preference: **`4 Neon`**; writing/reports/prose preference: **`4 Carbon`**; lightweight/low-quota fallback: `Helium` / `4 Hydrogen` | Dynamically evaluated (`low`–`xhigh`) |
+| **Claude** *(Antigravity Claude/GPT bucket)* | `Opus 5.5`, `Sonnet 5.5` | T3 / high-risk gates prefer **`Opus 5.5`**; lighter reviews & `<20%` quota fallback use **`Sonnet 5.5`** | Dynamically evaluated (`low`–`high`) |
+| **Codex** *(Codex Plus pool)* | `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-5.6-luna` | Prefer `gpt-6.3-astra` (high), `gpt-6.1-sol` (routine/fallback), `gpt-6.1-terra` (vision/GUI), `gpt-6-luna` (lightweight); **`gpt-6.2-*` series is explicitly downweighted** | Dynamically evaluated (`low`–`xhigh` auto-cap; `max` manual only) |
 
 ---
 
@@ -34,7 +36,7 @@ flowchart LR
 
 - **Zero external Python dependencies**: pure Python 3.10+ standard library.
 - **Strict security guardrails**:
-  - Configurable Codex model allowlist (defaults locked to `gpt-6.3-astra` & `gpt-6.1-sol`);
+  - Configurable 3-family model catalog & weighted Codex preferences (all visible Codex models enabled, `gpt-6.2-*` series downweighted by default, auto-routing effort capped at `xhigh`);
   - Forced `workspace-write` sandbox override (blocks `danger-full-access` without explicit opt-in);
   - Symlink-resolved sensitive directory blocklist (`/`, `$HOME`, `~/.ssh`, `~/.aws`, `~/.codex`, `~/.gemini`, `/etc`, `/Applications`, etc.) on both `--workdir` and `--add-dir`;
   - Strict regex validation on `--conversation` and `--resume` IDs to prevent CLI flag injection;
@@ -71,6 +73,20 @@ cd triplus
 ```
 
 > Or install directly as an Antigravity Plugin by pointing `~/.gemini/config/plugins.json` (or `skills.json`) to this repository.
+
+### macOS WidgetKit (macOS 14+)
+
+`bash macos/TriplusHUD/build_hud.sh` bundles the small and medium quota widgets in `dist/TriplusHUD.app` (linking `TriplusWidgetExtension` with `-e _NSExtensionMain`). The existing `--mode desktop` controls the separate AppKit panel. Install the whole app into `~/Applications` or `/Applications`, launch it once, and look for **Triplus** in Edit Widgets. The default ad-hoc build works locally on macOS without Xcode; set `TRIPLUS_CODESIGN_IDENTITY` to an Apple signing identity when signing for distribution or stricter macOS policies.
+
+Set `TRIPLUS_APP_GROUP` to a shared [macOS App Group](https://developer.apple.com/documentation/xcode/accessing-app-group-containers) authorized for both targets. The script sets the entitlements and does not provision profiles. Without a group, the HUD and CLI rely on access to the extension cache, which macOS can deny. The widget reads only cached five-hour quotas, requests updates every 15 minutes and marks data stale after 20 minutes. Keep the HUD running for automatic collection.
+
+```bash
+hud=dist/TriplusHUD.app/Contents/MacOS/TriplusHUD
+"$hud" --dump-widget-preview dist/small.png --widget-family small
+"$hud" --dump-widget-preview dist/medium.png --widget-family medium
+```
+
+Previews use sample data by default. Adding `--snapshot-json FILE` loads a quota snapshot and publishes its widget fields. Set `TRIPLUS_WIDGET_CACHE_FILE` to a temporary file to redirect writes or an empty string to disable them.
 
 ### Windows 浮窗（Preview）/ Windows HUD (Preview)
 
@@ -117,9 +133,10 @@ triplus doctor
 ### Usage Examples
 
 ```bash
-# 1. Inspect real-time remaining quotas (zero inference tokens spent)
+# 1. Inspect real-time remaining quotas & compute recommended 3-family route (zero inference tokens spent)
 triplus quota --summary
-triplus quota --json
+triplus route --task-type code --tier T2
+triplus route --task-type writing --tier T2 --no-quota
 
 # 2. Launch the cross-platform loopback concentric-ring web dashboard
 triplus dashboard
@@ -128,13 +145,16 @@ triplus dashboard
 triplus hud
 triplus hud --mode desktop
 
-# 4. Run a read-only Opus 5.5 kickoff review gate
-triplus opus --stage kickoff --effort medium --workdir ./my-project --prompt "Review architecture..."
+# 4. Run a read-only Claude kickoff review gate (Opus 5.5 default; --model sonnet for lighter / low-quota review)
+triplus claude --stage kickoff --model opus --effort medium --workdir ./my-project --prompt "Review architecture..."
 
-# 5. Dispatch a supervised Codex Plus task in workspace-write sandbox
+# 5. Delegate writing/prose polish to Gemini 4 Carbon (auto-selected when --task-type writing)
+triplus gemini --task-type writing --effort medium --workdir ./my-project --prompt "Polish technical report..."
+
+# 6. Dispatch a supervised Codex Plus task in workspace-write sandbox
 triplus codex --model gpt-6.3-astra --effort high --workdir ./my-project --prompt "Implement module..."
 
-# 6. Set THREAD_ID to the ID from step 5, then send feedback to the same thread
+# 7. Set THREAD_ID to the ID from step 6, then send feedback to the same thread
 triplus codex --model gpt-6.3-astra --effort high --workdir ./my-project --resume "$THREAD_ID" --prompt "Fix failing edge case..."
 ```
 
@@ -157,9 +177,9 @@ You can customize binary paths (`TRIPLUS_AGY_BIN` / `TRIPLUS_CODEX_BIN`), review
 
 Both upstream CLI interfaces report **bucket-level** remaining percentages rather than per-model absolute token balances:
 
-- **Antigravity Gemini bucket**: shared across Gemini models (including Gemini 4 Neon).
-- **Antigravity Claude/GPT bucket**: shared across Claude/3P models (including Claude Opus 5.5).
-- **Codex Plus pool**: shared across `gpt-6.3-astra` and `gpt-6.1-sol` (different models consume pool capacity at different rates; per-model sub-buckets are automatically surfaced if returned by the backend).
+- **Antigravity Gemini bucket**: shared across all Gemini models (`4 Neon`, `4 Carbon`, `Helium`, `4 Hydrogen`, `Orchestrator`).
+- **Antigravity Claude/GPT bucket**: shared across Claude models (`Opus 5.5`, `Sonnet 5.5`).
+- **Codex Plus pool**: shared across all Codex models (`gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna`, downweighted `gpt-6.2-*`, etc.; per-model sub-buckets are automatically surfaced if returned by the backend).
 
 Triplus **never** automatically consumes Codex free rate-limit reset credits.
 

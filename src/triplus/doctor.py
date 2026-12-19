@@ -42,15 +42,22 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
     cfg_path = default_config_path()
     try:
         loaded = cfg if cfg is not None else load_config()
+        gcfg = loaded.get("gemini") or {}
+        rcfg = loaded.get("reviewer") or {}
         ecfg = loaded.get("executor") or {}
+        g_fams = len(gcfg.get("families") or {})
+        c_fams = len(rcfg.get("families") or {})
+        cx_models = sorted((ecfg.get("allowed_models") or {}).keys())
+        down_pref = ecfg.get("downweighted_prefixes") or []
         checks.append(
             {
                 "name": "config",
                 "ok": True,
                 "detail": (
                     f"{cfg_path} ({'已自定义' if cfg_path.is_file() else '使用内置默认'}) | "
-                    f"白名单: {sorted((ecfg.get('allowed_models') or {}).keys())} | "
-                    f"默认沙箱: {ecfg.get('default_sandbox')}"
+                    f"Gemini {g_fams}族 / Claude {c_fams}族 / Codex {len(cx_models)}模型"
+                    + (f" (降权: {','.join(down_pref)})" if down_pref else "")
+                    + f" | 默认沙箱: {ecfg.get('default_sandbox')}"
                 ),
             }
         )

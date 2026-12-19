@@ -14,8 +14,9 @@ from . import __version__
 from .codex import run_codex_task
 from .config import default_config_path, load_config, windows_powershell_path, write_default_config
 from .doctor import format_doctor, run_doctor
-from .opus import ALLOWED_STAGES, run_opus_review
+from .opus import ALLOWED_GEMINI_MODES, ALLOWED_STAGES, run_gemini_task, run_opus_review
 from .quota import collect_snapshot, format_summary, render_html
+from .routing import CANONICAL_TASK_TYPES, evaluate_route, format_route
 from .security import windows_subprocess_kwargs
 from .web import serve_dashboard
 
@@ -119,6 +120,7 @@ def _cmd_opus(args: argparse.Namespace) -> int:
         prompt=brief,
         stage=args.stage,
         effort=args.effort,
+        model=getattr(args, "model", None),
         context_text=context_text,
         workdir=args.workdir,
         conversation_id=args.conversation,
@@ -169,6 +171,62 @@ def _cmd_codex(args: argparse.Namespace) -> int:
         out_path.write_text(encoded, encoding="utf-8")
     print(encoded)
     return rc
+
+
+def _cmd_gemini(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    if args.prompt_file:
+        brief = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        brief = sys.stdin.read()
+    elif args.prompt:
+        brief = args.prompt
+    else:
+        print(json.dumps({"ok": False, "error": "必须提供 --prompt、--prompt-file 或 stdin 内容"}, ensure_ascii=False))
+        return 2
+
+    context_text = Path(args.context_file).read_text(encoding="utf-8") if args.context_file else None
+    rc, result = run_gemini_task(
+        prompt=brief,
+        model=args.model,
+        effort=args.effort,
+        task_type=args.task_type,
+        mode=args.mode,
+        context_text=context_text,
+        workdir=args.workdir,
+        conversation_id=args.conversation,
+        timeout=args.timeout,
+        cfg=cfg,
+        telemetry_override=args.telemetry_log,
+    )
+    encoded = json.dumps(result, ensure_ascii=False, indent=2)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(encoded, encoding="utf-8")
+    print(encoded)
+    return rc
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    snap = None if args.no_quota else collect_snapshot(cfg=cfg)
+    try:
+        plan = evaluate_route(
+            task_type=args.task_type,
+            tier=args.tier,
+            complexity=args.complexity,
+            quota_snapshot=snap,
+            cfg=cfg,
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    if args.json:
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+    else:
+        print(format_route(plan))
+    return 0
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -316,19 +374,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--runs-file")
     p_q.set_defaults(func=_cmd_quota)
 
-    # opus
-    p_o = sub.add_parser("opus", help="调用 Claude Opus 5.5 只读方向与基调审核门禁")
-    p_o.add_argument("--stage", choices=ALLOWED_STAGES, default="kickoff")
-    p_o.add_argument("--effort", choices=["low", "medium", "high"])
-    p_o.add_argument("--prompt")
-    p_o.add_argument("--prompt-file")
-    p_o.add_argument("--context-file")
-    p_o.add_argument("--workdir")
-    p_o.add_argument("--conversation")
-    p_o.add_argument("--timeout", type=int)
-    p_o.add_argument("--telemetry-log")
-    p_o.add_argument("--out")
-    p_o.set_defaults(func=_cmd_opus)
+    # opus / claude (Claude family review gate)
+    for cmd_name, cmd_help in (
+        ("opus", "调用 Claude（默认 Opus 5.5，可选 Sonnet 5.5）只读方向与基调审核门禁"),
+        ("claude", "调用 Claude 全系列（Opus 5.5 / Sonnet 5.5）只读审核门禁（同 opus）"),
+    ):
+        p_o = sub.add_parser(cmd_name, help=cmd_help)
+        p_o.add_argument("--stage", choices=ALLOWED_STAGES, default="kickoff")
+        p_o.add_argument("--model", help="Claude 模型族或完整 ID（如 opus / sonnet / claude-sonnet-5-5-medium）")
+        p_o.add_argument("--effort", choices=["low", "medium", "high"])
+        p_o.add_argument("--prompt")
+        p_o.add_argument("--prompt-file")
+        p_o.add_argument("--context-file")
+        p_o.add_argument("--workdir")
+        p_o.add_argument("--conversation")
+        p_o.add_argument("--timeout", type=int)
+        p_o.add_argument("--telemetry-log")
+        p_o.add_argument("--out")
+        p_o.set_defaults(func=_cmd_opus)
+
+    # gemini (all Antigravity Gemini models; defaults to 4 Neon, writing -> 4 Carbon)
+    p_g = sub.add_parser("gemini", help="调用 Antigravity Gemini 全系列（默认 4 Neon，文字任务偏好 4 Carbon）")
+    p_g.add_argument("--model", help="模型族或完整 ID（neon/carbon/helium/hydrogen/orchestrator-neon/orchestrator-carbon 或完整 ID）")
+    p_g.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
+    p_g.add_argument("--task-type", help=f"任务类型（{', '.join(CANONICAL_TASK_TYPES)} 等；writing 默认选 4 Carbon）")
+    p_g.add_argument("--mode", choices=ALLOWED_GEMINI_MODES, default="plan")
+    p_g.add_argument("--prompt")
+    p_g.add_argument("--prompt-file")
+    p_g.add_argument("--context-file")
+    p_g.add_argument("--workdir")
+    p_g.add_argument("--conversation")
+    p_g.add_argument("--timeout", type=int)
+    p_g.add_argument("--telemetry-log")
+    p_g.add_argument("--out")
+    p_g.set_defaults(func=_cmd_gemini)
+
+    # route (deterministic 3-family model + effort calculator)
+    p_r = sub.add_parser("route", help="结合任务类型、等级、复杂度与实时额度计算三族推荐模型与思考强度")
+    p_r.add_argument("--task-type", choices=CANONICAL_TASK_TYPES, default="general", help="任务类型（writing 默认选 4 Carbon，vision 默认选 gpt-6.1-terra）")
+    p_r.add_argument("--tier", choices=["T1", "T2", "T3"], default="T2", help="任务等级")
+    p_r.add_argument("--complexity", choices=["low", "medium", "high", "extreme"], help="思考复杂度（默认随 tier 映射）")
+    p_r.add_argument("--no-quota", action="store_true", help="离线计算（不实时拉取双端额度）")
+    p_r.add_argument("--json", action="store_true")
+    p_r.set_defaults(func=_cmd_route)
 
     # codex
     p_c = sub.add_parser("codex", help="按白名单与安全沙箱派发/返工 Codex 执行任务")

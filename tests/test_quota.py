@@ -112,6 +112,7 @@ for line in sys.stdin:
         self.assertIn("\\u003c/script\\u003e", doc)
         self.assertIn("function esc(v)", doc)
 
+    @patch.dict(os.environ, TRIPLUS_WIDGET_CACHE_FILE="")
     def test_partial_failure_isolation_via_collect_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bad_agy = Path(td) / "bad_agy.py"

@@ -16,13 +16,16 @@ import os
 import queue
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .config import find_agy_binary, find_codex_binary, load_config, resolve_telemetry_path
+from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, load_config, resolve_telemetry_path
+from .routing import rank_codex_models
 from .security import escape_html_text, redact_sensitive, windows_subprocess_kwargs
 
 
@@ -403,7 +406,13 @@ def compute_routing(
     high_model: str = "gpt-6.3-astra",
     low_model: str = "gpt-6.1-sol",
     allowed_models: list[str] | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    loaded = cfg if cfg is not None else DEFAULT_CONFIG
+    gcfg = loaded.get("gemini") or DEFAULT_CONFIG["gemini"]
+    rcfg = loaded.get("reviewer") or DEFAULT_CONFIG["reviewer"]
+    ecfg = loaded.get("executor") or DEFAULT_CONFIG["executor"]
+
     g = ag.get("gemini") or {}
     c = ag.get("claude") or {}
     x = codex.get("codex") or {}
@@ -428,23 +437,47 @@ def compute_routing(
         codex_note = "Codex 普通额度已耗尽，暂停派发或手动检查重置券"
     elif codex_min is not None and codex_min < warn_threshold:
         codex_high_rec = low_model
-        codex_note = f"Codex 剩余 {codex_min:.0f}%（<{warn_threshold:.0f}%），建议中低难降级 {short_low}"
+        codex_note = f"Codex 剩余 {codex_min:.0f}%（<{warn_threshold:.0f}%），建议中低难降级 {short_low} / 6-luna（6.2 系列已降权）"
     else:
         codex_high_rec = high_model
-        codex_note = f"额度充足：高难 {short_high} / 低难 {short_low}"
+        codex_note = f"Codex 额度充足：高难 {short_high} / 常规 {short_low} / 视觉 6.1-terra（6.2 系列权重已调低）"
 
+    claude_primary = str(rcfg.get("default_family", "claude-opus-5-5"))
+    claude_fallback = str(rcfg.get("fallback_family", "claude-sonnet-5-5"))
     if not ag.get("ok"):
         opus_gate_rec = "unavailable"
+        claude_rec_family = claude_primary
         opus_note = f"Antigravity 额度读取失败：{ag.get('error')}"
     elif opus_min is not None and opus_min <= crit_threshold:
         opus_gate_rec = "skip-quota-low"
-        opus_note = f"Claude/GPT 桶剩余 {opus_min:.0f}%，暂停自动 Opus 审阅，关键高风险请人工确认"
+        claude_rec_family = claude_fallback
+        opus_note = f"Claude/GPT 桶剩余 {opus_min:.0f}%，暂停自动重审；必要时可人工确认或轻用 {claude_fallback}"
     elif opus_min is not None and opus_min < warn_threshold:
         opus_gate_rec = "kickoff-only-low-medium"
-        opus_note = f"Claude/GPT 桶剩余 {opus_min:.0f}%，建议收紧为开局单门禁并降低档位"
+        claude_rec_family = claude_fallback
+        opus_note = f"Claude/GPT 桶剩余 {opus_min:.0f}%，T2 优先降级 {claude_fallback}，T3 收紧为开局单门禁"
     else:
         opus_gate_rec = "adaptive"
-        opus_note = "Claude Opus 5.5 额度充足：按 T1 跳过 / T2 开局审 / T3 首尾双审自适应执行"
+        claude_rec_family = claude_primary
+        opus_note = f"Claude 额度充足：高难/终审优先 {claude_primary}，中轻审可选 {claude_fallback}"
+
+    gem_default = str(gcfg.get("default_family", "gemini-4-neon"))
+    gem_writing = str(gcfg.get("writing_family", "gemini-4-carbon"))
+    if not ag.get("ok"):
+        gem_policy = "unavailable"
+    elif neon_min is not None and neon_min < warn_threshold:
+        gem_policy = "conserve-helium-hydrogen"
+    else:
+        gem_policy = "prefer-neon-carbon"
+
+    ranked = rank_codex_models(loaded)
+    if allowed_models is not None:
+        allowed_set = set(allowed_models)
+        ranked = [r for r in ranked if r["model"] in allowed_set]
+        allowed_list = sorted(allowed_models)
+    else:
+        allowed_list = sorted(r["model"] for r in ranked)
+    downweighted_models = [r["model"] for r in ranked if r["downweighted"]]
 
     levels = [neon_health, opus_health, codex_health]
     if "critical" in levels:
@@ -459,14 +492,33 @@ def compute_routing(
         "warn_threshold_pct": warn_threshold,
         "critical_threshold_pct": crit_threshold,
         "agents": {
-            "neon": {"min_remaining_pct": neon_min, "health": neon_health},
-            "opus": {"min_remaining_pct": opus_min, "health": opus_health, "recommended_policy": opus_gate_rec},
+            "neon": {
+                "min_remaining_pct": neon_min,
+                "health": neon_health,
+                "recommended_policy": gem_policy,
+                "preferred_general_family": gem_default,
+                "preferred_writing_family": gem_writing,
+                "available_families": sorted((gcfg.get("families") or {}).keys()),
+            },
+            "opus": {
+                "min_remaining_pct": opus_min,
+                "health": opus_health,
+                "recommended_policy": opus_gate_rec,
+                "preferred_family": claude_primary,
+                "fallback_family": claude_fallback,
+                "recommended_family": claude_rec_family,
+                "available_families": sorted((rcfg.get("families") or {}).keys()),
+            },
             "codex": {
                 "min_remaining_pct": codex_min,
                 "health": codex_health,
                 "recommended_high_model": codex_high_rec,
                 "locked_low_model": low_model,
-                "allowed_models": sorted(allowed_models or [high_model, low_model]),
+                "vision_model": str(ecfg.get("vision_model", "gpt-6.1-terra")),
+                "lightweight_model": str(ecfg.get("lightweight_model", "gpt-6-luna")),
+                "allowed_models": allowed_list,
+                "ranked_models": [r["model"] for r in ranked],
+                "downweighted_models": downweighted_models,
             },
         },
         "advisories": [codex_note, opus_note],
@@ -500,6 +552,46 @@ def read_recent_runs(path: Path | None, limit: int = 5) -> list[dict[str, Any]]:
     except OSError:
         return []
     return rows[-limit:][::-1]
+
+
+def _write_widget_snapshot(snap: dict[str, Any]) -> None:
+    """Publish only the five-hour buckets from the already redacted snapshot."""
+    override = os.environ.get("TRIPLUS_WIDGET_CACHE_FILE")
+    if override is not None and override.strip().lower() in ("", "0", "off", "false"):
+        return
+    try:
+        if override:
+            path = Path(override).expanduser()
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        else:
+            cache = Path.home() / "Library/Containers/io.github.triplus.hud.widget/Data/Library/Caches"
+            if not cache.is_dir():
+                return
+            path = cache / "triplus-widget-snapshot.json"
+
+        def bucket(provider: str, name: str) -> dict[str, Any]:
+            window = (snap[provider].get(name) or {}).get("five_hour") or {}
+            return {"five_hour": {k: window.get(k) for k in ("remaining_pct", "reset_iso")}}
+
+        data = {
+            "schema_version": snap["schema_version"],
+            "collected_at_utc": snap["collected_at_utc"],
+            "antigravity": {
+                "ok": snap["antigravity"]["ok"],
+                "gemini": bucket("antigravity", "gemini"),
+                "claude": bucket("antigravity", "claude"),
+            },
+            "codex": {"ok": snap["codex"]["ok"], "codex": bucket("codex", "codex")},
+        }
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        try:
+            with tmp:
+                json.dump(data, tmp, allow_nan=False)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass  # A protected or unavailable container must never break quota collection.
 
 
 def collect_snapshot(
@@ -549,6 +641,7 @@ def collect_snapshot(
         high_model=high_model,
         low_model=low_model,
         allowed_models=allowed_models,
+        cfg=loaded,
     )
     recent_runs = read_recent_runs(t_path)
 
@@ -571,9 +664,15 @@ def collect_snapshot(
         "codex": codex,
         "routing": routing,
         "recent_runs": recent_runs,
-        "bucket_disclosure": f"两端接口均按额度桶计量：Neon 对应 Antigravity Gemini 桶，Opus 对应 Claude/GPT 桶，{high_model} 与 {low_model} 共享 Codex 限额池。",
+        "bucket_disclosure": (
+            "两端接口均按额度桶计量：Antigravity Gemini 桶覆盖 4 Neon / 4 Carbon / Helium / 4 Hydrogen / Orchestrator，"
+            "Claude/GPT 桶覆盖 Opus 5.5 / Sonnet 5.5，Codex 共享池覆盖全部 Codex 模型（6.2 系列权重已调低）。"
+        ),
     }
-    return redact_sensitive(snap)
+    cleaned = redact_sensitive(snap)
+    if sys.platform == "darwin" and (ag.get("ok") or codex.get("ok")):
+        _write_widget_snapshot(cleaned)
+    return cleaned
 
 
 def format_summary(snap: dict[str, Any]) -> str:
@@ -604,8 +703,8 @@ def format_summary(snap: dict[str, Any]) -> str:
     cx = snap["codex"]
     x = cx.get("codex") or {}
 
-    lines.append(row("Gemini 4 Neon", g.get("five_hour"), g.get("weekly"), None if ag.get("ok") else ag.get("error")))
-    lines.append(row("Claude Opus 5.5", c.get("five_hour"), c.get("weekly"), None if ag.get("ok") else ag.get("error")))
+    lines.append(row("Gemini (4 Neon+)", g.get("five_hour"), g.get("weekly"), None if ag.get("ok") else ag.get("error")))
+    lines.append(row("Claude (Opus/Son)", c.get("five_hour"), c.get("weekly"), None if ag.get("ok") else ag.get("error")))
     lines.append(
         row(
             f"Codex ({x.get('plan_type') or 'plus'})",

@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Foundation
 import SwiftUI
+import WidgetKit
 
 // MARK: - Data Models (matching `triplus quota --json`)
 
@@ -223,6 +224,52 @@ enum LaunchAgentManager {
     }
 }
 
+private extension WidgetSnapshot {
+    func publish() {
+        guard antigravity.ok || codex.ok, schemaVersion == "1.0", collectedAtUtc != nil else { return }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.dateEncodingStrategy = .iso8601
+        guard let payload = try? encoder.encode(self) else { return }
+
+        let fm = FileManager.default
+        var targets: [URL] = []
+        if let override = ProcessInfo.processInfo.environment["TRIPLUS_WIDGET_CACHE_FILE"] {
+            guard !["", "0", "off", "false"].contains(override.lowercased()) else { return }
+            let target = URL(fileURLWithPath: override)
+            do {
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            } catch { return }
+            targets.append(target)
+        } else {
+            if let group = Self.groupFile { targets.append(group) }
+            let cache = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Containers/io.github.triplus.hud.widget/Data/Library/Caches")
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: cache.path, isDirectory: &isDir) && isDir.boolValue {
+                targets.append(cache.appendingPathComponent(Self.filename))
+            }
+        }
+        var updated = false
+        for target in targets {
+            do {
+                let dir = target.deletingLastPathComponent()
+                // Set private permissions before writing any bytes or replacing the last good snapshot.
+                let path = dir.appendingPathComponent(".triplus-" + UUID().uuidString).path
+                let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+                guard fd >= 0 else { continue }
+                let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                defer { unlink(path) }
+                try file.write(contentsOf: payload)
+                try file.close()
+                if rename(path, target.path) == 0 { updated = true }
+            } catch { continue }
+        }
+        if updated { WidgetCenter.shared.reloadAllTimelines() }
+    }
+}
+
 // MARK: - Portable Runner Discovery & ViewModel
 
 final class TriplusStore: ObservableObject {
@@ -333,6 +380,7 @@ final class TriplusStore: ObservableObject {
               let decoded = try? JSONDecoder().decode(QuotaSnapshot.self, from: data) else {
             return false
         }
+        try? WidgetSnapshot.decode(data).publish()
         snapshot = decoded
         isLoading = false
         lastError = nil
@@ -440,6 +488,8 @@ final class TriplusStore: ObservableObject {
                     env["PYTHONPATH"] = pyPath
                 }
             }
+            env["TRIPLUS_WIDGET_CACHE_FILE"] = "" // The host publishes both copies after decoding.
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             proc.environment = env
 
             let outPipe = Pipe()
@@ -507,6 +557,7 @@ final class TriplusStore: ObservableObject {
 
                 let decoder = JSONDecoder()
                 if !outData.isEmpty, let decoded = try? decoder.decode(QuotaSnapshot.self, from: outData) {
+                    try? WidgetSnapshot.decode(outData).publish()
                     DispatchQueue.main.async {
                         self.snapshot = decoded
                         self.isLoading = false
@@ -578,27 +629,6 @@ func fmtPctPrecise(_ pct: Double?) -> String {
         return "\(Int(v.rounded()))%"
     }
     return String(format: "%.1f%%", v)
-}
-
-func adaptiveColor(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat)) -> Color {
-    Color(nsColor: NSColor(name: nil) { appearance in
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let rgb = isDark ? dark : light
-        return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1.0)
-    })
-}
-
-enum TriplusPalette {
-    // Low-saturation 3-depth slate blue (Outer -> Middle -> Inner)
-    static let neonBlue  = adaptiveColor(dark: (0.32, 0.48, 0.69), light: (0.18, 0.31, 0.48)) // #527AB0 / #2E4F7A
-    static let opusBlue  = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.32, 0.46, 0.65)) // #7A9EC7 / #5275A6
-    static let codexBlue = adaptiveColor(dark: (0.68, 0.78, 0.88), light: (0.49, 0.62, 0.77)) // #ADC7E0 / #7D9EC4
-
-    // Muted UI accents & alert tones
-    static let pinAccent = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.26, 0.42, 0.62))
-    static let chipBlue  = adaptiveColor(dark: (0.62, 0.74, 0.86), light: (0.29, 0.45, 0.64))
-    static let warning   = adaptiveColor(dark: (0.82, 0.62, 0.38), light: (0.72, 0.47, 0.18))
-    static let critical  = adaptiveColor(dark: (0.80, 0.42, 0.42), light: (0.72, 0.28, 0.28))
 }
 
 func effectiveRingColor(base: Color, pct: Double?, warn: Double, crit: Double, ok: Bool, allowed: Bool) -> Color {
@@ -1408,8 +1438,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 // MARK: - Main Entry
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@main
+@MainActor
+struct TriplusHUD {
+    static func main() {
+        let args = CommandLine.arguments
+        func value(_ flag: String) -> String? {
+            guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+            return args[i + 1]
+        }
+        if args.contains("--dump-widget-preview") {
+            guard let path = value("--dump-widget-preview"), let size = value("--widget-family"),
+                  ["small", "medium"].contains(size) else { exit(2) }
+            do {
+                let now = Date()
+                let snapshot: WidgetSnapshot
+                if let input = value("--snapshot-json") {
+                    snapshot = try WidgetSnapshot.decode(Data(contentsOf: URL(fileURLWithPath: input)))
+                    snapshot.publish()
+                } else {
+                    snapshot = .sample(at: now)
+                }
+                let small = size == "small"
+                let dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+                let view = QuotaWidgetView(entry: QuotaEntry(date: now, snapshot: snapshot),
+                                           previewFamily: small ? .systemSmall : .systemMedium)
+                    .padding(16)
+                    .frame(width: small ? 170 : 364, height: 170)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 24))
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2
+                guard let image = renderer.cgImage,
+                      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+                else { throw CocoaError(.fileWriteUnknown) }
+                try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+            } catch {
+                fputs("Widget preview failed: \(error)\n", stderr)
+                exit(1)
+            }
+            return
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}

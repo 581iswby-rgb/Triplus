@@ -1,14 +1,55 @@
-# Triplus 路由细则、配置规范与备用通道参考
+# Triplus v2 三族全模型目录、路由细则与备用通道参考
 
-## 1. 任务复杂度定级（T1 / T2 / T3）
+## 1. 三族全量可用模型目录与默认偏好权重
 
-| 维度 | T1（简单/常规） | T2（中等/工程实现） | T3（高难/架构/高风险） |
+### 1.1 Gemini 族（Antigravity Gemini 桶）
+
+| 模型族 | 可用思考强度（模型 ID） | 默认权重 | 定位与偏好 |
 |---|---|---|---|
-| 影响范围 | 1–2 个局部文件，无公共接口变更 | 多文件功能、脚本或模块级改动 | 架构选型、跨模块重构、协议/数据结构变更 |
-| 需求确定性 | 明确、无歧义、无风格/方向取舍 | 需要确认实现路线、基调或验收口径 | 开放设计、科研方法论、正式对外文档/交付 |
-| 风险级别 | 易回滚、无外部副作用 | 存在边界条件、兼容性或性能风险 | 不可逆变更、权限安全、高精度复算或高成本任务 |
-| Opus 5.5 | 跳过 | `kickoff`（`medium`，极明确可降 `low`） | `kickoff` + `final`（`high`） |
-| Codex 模型 | `gpt-6.1-sol`（`low` / `medium`） | `gpt-6.3-astra`（`medium` / `high`） | `gpt-6.3-astra`（`high` / `xhigh`） |
+| **Gemini 4 Neon** | `low` / `medium` / `high` / `xhigh` (`gemini-4-neon-*`) | `100` | **默认首选**：通用主控、代码监工、独立验收、架构协调 |
+| **Gemini 4 Carbon** | `low` / `medium` / `high` (`gemini-4-carbon-*`) | `95` | **文字任务首选**：报告、文档、文案、润色与中文表达精修 |
+| **Gemini Orchestrator** | `neon` (`gemini-pro-orchestrator-neon`) / `carbon` (`gemini-pro-orchestrator`) | `75` | 复杂多步编排备选 |
+| **Gemini Helium** | `low` / `medium` / `high` / `xhigh` (`gemini-helium-*`) | `70` | 均衡快反 / Gemini 桶预警降级备选 |
+| **Gemini 4 Hydrogen** | `low` / `medium` / `high` / `xhigh` (`gemini-4-hydrogen-*`) | `60` | 轻量批处理 / 低额度节能备选 |
+
+### 1.2 Claude 族（Antigravity Claude/GPT 桶）
+
+| 模型族 | 可用思考强度（模型 ID） | 默认权重 | 定位与偏好 |
+|---|---|---|---|
+| **Claude Opus 5.5** | `low` / `medium` / `high` (`claude-opus-5-5-*`) | `100` | **高难与终审首选**：T3 架构、高风险红线、关键方向与交付终审 |
+| **Claude Sonnet 5.5** | `low` / `medium` / `high` (`claude-sonnet-5-5-*`) | `80` | **中轻审与降级备选**：T2 常规评审、代码/文案快审、Claude 桶低额度降级 |
+
+### 1.3 Codex 族（Codex Plus 共享池）
+
+| 模型 Slug | 支持思考强度 | 默认权重 | 定位与偏好 |
+|---|---|---|---|
+| **`gpt-6.3-astra`** | `low` / `medium` / `high` / `xhigh` / `max` / `ultra` / `persistent` | `100` | **旗舰主力**：T2/T3 复杂工程、重构与架构落地 |
+| **`gpt-6.1-sol`** | `low` / `medium` / `high` / `xhigh` / `max` / `ultra` | `88` | **常规与降级首选**：T1 常规编码、T2 低额度降级 |
+| **`gpt-6.1-terra`** | `low` / `medium` / `high` / `xhigh` / `max` / `ultra` | `84` | **视觉 / GUI 专长**：截图理解、桌面 UI / Computer Use 任务 |
+| **`gpt-6-luna`** | `low` / `medium` / `high` / `xhigh` / `max` | `76` | **轻量低耗备选**：极简任务与低额度 T1 保底 |
+| `gpt-6.2-astra` | `low`–`ultra` | **`45`（降权）** | **6.2 系列权重调低**：保留可用，但不作为自动首选 |
+| `gpt-6.2-sol` | `low`–`ultra` | **`40`（降权）** | **6.2 系列权重调低**：保留可用，但不作为自动首选 |
+| `gpt-6-astra` / `gpt-6-sol` / `gpt-5.6-luna` | 各自支持档位 | `30` / `25` / `20` | 历史代际兼容模型，仅显式指定或兜底使用 |
+
+> 隐藏模型（`visibility == "hide"`，如 `gpt-reserve`、`codex-auto-review`、`gpt-5.6-sol/terra`）默认不放进自动路由池；如需使用可在 `~/.config/triplus/config.json` 的 `executor.allowed_models` 中手动加入。
+
+---
+
+## 2. 思考强度评估与 Ponytail 工程纪律
+
+思考强度由主控显式评估任务类型、等级、复杂度并结合实时额度计算（`triplus route --task-type <type> --tier <T1|T2|T3> [--complexity <lvl>]`；不使用易误判的关键词正则猜测）：
+
+1. **任务等级与复杂度**：
+   - `T1 / low`：优先 `low`（常规编码或中等篇幅可到 `medium`）；
+   - `T2 / medium`：优先 `medium`，涉及多文件耦合、边界条件或安全策略时升 `high`；
+   - `T3 / high`：优先 `high`；极端深度推理/算法证明/大型重构（`complexity=extreme`）且额度健康时升 `xhigh`。
+2. **安全上限**：Codex 自动路由默认设 `auto_max_effort = "xhigh"`；`max` 仅极难场景手动显式传入，**绝不自动触发 `ultra` / `persistent`** 防止隐式委派耗尽配额。
+3. **实时额度自适应降档**：当对应额度桶 `< warn_threshold_pct`（默认 `20%`）时自动下调一档思考强度或切换高性价比模型；低于 `critical_threshold_pct`（默认 `10%`）时暂停高耗自动派发并提示用户确认（Triplus **绝不**自动消耗 Codex 重置券）。
+4. **Ponytail 工程纪律（仅适用于工程/代码任务，文字报告任务豁免）**：
+   - **范围先行**：改代码前先清点所有调用方、测试、配置与可能破坏的用户契约；
+   - **最小完整阶梯**：YAGNI → 复用现有代码 → 标准库/原生平台 → 已有依赖 → 清晰一行 → 最小完整实现；改 Bug 必须修在共享根因处；
+   - **评审优先级**：`Correct → Safe → Scale → Tested → Fast → Lean`，无具体复现案例不提问题，优先删除冗余与合并重复拷贝；
+   - **不可削减项**：信任边界校验、防丢数据错误处理、安全防护、硬件/平台真实校准、非平凡逻辑的 1 个失败即报错检查；有已知上限的刻意简化标 `shortcut: <上限>, <何时升级>`。
 
 ### 强制升格条件
 满足任一项不得降为 T1：
@@ -18,49 +59,34 @@
 
 ---
 
-## 2. 实时额度联动与降级策略
-
-默认阈值可在 `~/.config/triplus/config.json` 中调整（默认 `warn = 20%`、`critical = 10%`）：
-
-1. **Codex 限额池**：
-   - `min(5h, weekly) >= 20%` 且 `ordinary_usage_allowed == true`：正常按 T1=`low_difficulty_model`、T2/T3=`high_difficulty_model` 路由。
-   - `10% < min(5h, weekly) < 20%`：提示用户剩余比例与重置倒计时；T2 中等任务优先降级 `gpt-6.1-sol`（`high`），仅 T3 核心难点保留 `gpt-6.3-astra`。
-   - `min(5h, weekly) <= 10%` 或 `ordinary_usage_allowed == false`：暂停自动派发高消耗任务，由用户决定等待重置或手动动用重置券（Triplus **绝不**自动消耗重置券）。
-2. **Antigravity Claude/GPT 桶（Opus）**：
-   - `10% < min(5h, weekly) < 20%`：T3 优先收紧为开局单门禁并酌情降档。
-   - `min(5h, weekly) <= 10%`：暂停自动调用 Opus，改由 Neon 提示后请用户确认方向。
-3. **Antigravity Gemini 桶（Neon）**：
-   - 低于 `20%` 时提醒用户，减少冗余探索轮次。
-
----
-
 ## 3. 声明式配置（`~/.config/triplus/config.json`）
 
-运行 `triplus config init` 生成默认配置文件（权限 `0600`），可自定义：
+运行 `triplus config init` 生成默认配置文件（`schema_version: "2.0"`，权限 `0600`），可自定义：
 - `binaries.agy` / `binaries.codex`：覆盖自动探测的 CLI 路径（也支持 `TRIPLUS_AGY_BIN`、`TRIPLUS_CODEX_BIN` 环境变量）；
-- `reviewer.models_by_effort` / `default_effort` / `timeout_seconds` / `max_prompt_chars`；
-- `executor.high_difficulty_model` / `low_difficulty_model` / `allowed_models` / `default_sandbox` / `forbidden_paths`；
+- `gemini.default_family` / `writing_family` / `lightweight_families` / `families`；
+- `reviewer.default_family` / `fallback_family` / `families` / `models_by_effort` / `default_effort`；
+- `executor.high_difficulty_model` / `low_difficulty_model` / `vision_model` / `lightweight_model` / `allowed_models` / `model_weights` / `downweighted_prefixes` / `auto_max_effort` / `default_sandbox` / `forbidden_paths`；
 - `quota.warn_threshold_pct` / `critical_threshold_pct` / `timeout_seconds`；
 - `telemetry.enabled` / `max_entries` / `path`（默认 `~/.local/state/triplus/runs.jsonl`，自动脱敏、加文件锁并轮转保留最近 500 条）。
 
 ---
 
-## 4. Claude Opus 5.5 备用审核通道（Antigravity 原生 `swarm`）
+## 4. Claude 备用审核通道（Antigravity 原生 `swarm`）
 
-首选通道是 `triplus opus`（同步 JSON Schema + `--mode plan`）。**仅当返回 `fallback_recommended: true`** 且当前会话支持 `swarm` 工具时，本 Skill 授权启用原生 `swarm` 备用通道：
+首选通道是 `triplus claude`（兼容别名 `triplus opus`，同步 JSON Schema + `--mode plan`）。**仅当返回 `fallback_recommended: true`** 且当前会话支持 `swarm` 工具时，本 Skill 授权启用原生 `swarm` 备用通道：
 
-1. 调用 `swarm{action:"models"}` 确认目标审核模型可用；
-2. 调用 `swarm{action:"title", title:"Triplus Opus Review"}` 与：
+1. 调用 `swarm{action:"models"}` 确认目标审核模型（`claude-opus-5-5-<effort>` 或 `claude-sonnet-5-5-<effort>`）可用；
+2. 调用 `swarm{action:"title", title:"Triplus Claude Review"}` 与：
    ```text
    swarm{
      action: "add",
-     name: "opus-reviewer",
+     name: "claude-reviewer",
      model: "claude-opus-5-5-<effort>",
      workspace: "inherit",
-     brief: "你是 Triplus 只读审核员（Claude Opus 5.5）。禁止修改任何文件或执行写命令。请针对以下任务输出方向总结、输出基调、硬性红线、潜在风险与独立验收清单，并以 [done] 开头回复 @coordinator：<任务简报>"
+     brief: "你是 Triplus 只读审核员。禁止修改任何文件或执行写命令。请针对以下任务输出方向总结、输出基调、硬性红线、潜在风险与独立验收清单，并以 [done] 开头回复 @coordinator：<任务简报>"
    }
    ```
-3. 审核完成后按同等 `approved / revise / block` 门禁推进，任务结束后 `swarm{action:"kill", name:"opus-reviewer"}`。
+3. 审核完成后按同等 `approved / revise / block` 门禁推进，任务结束后 `swarm{action:"kill", name:"claude-reviewer"}`。
 
 ---
 
@@ -78,13 +104,15 @@
 | 场景 | 命令 |
 |---|---|
 | 环境体检 | `triplus doctor` |
+| 动态路由与思考强度计算 | `triplus route --task-type code\|writing\|vision\|review\|general --tier T1\|T2\|T3 [--complexity low\|medium\|high\|extreme]` |
 | 额度摘要 / JSON / HTML | `triplus quota --summary` / `--json` / `--html -` |
-| Opus 审核 | `triplus opus --stage kickoff\|drift\|final --effort low\|medium\|high --workdir <dir> --prompt <text>` |
-| Codex 执行 | `triplus codex --model gpt-6.3-astra\|gpt-6.1-sol --effort <lvl> --workdir <dir> --prompt <text>` |
+| Gemini 调用（文字默认 4 Carbon） | `triplus gemini --task-type writing --effort medium --prompt <text>` |
+| Claude 审核（Opus / Sonnet） | `triplus claude --stage kickoff\|drift\|final --model opus\|sonnet --effort low\|medium\|high --workdir <dir> --prompt <text>` |
+| Codex 执行（全可见模型） | `triplus codex --model gpt-6.3-astra\|gpt-6.1-sol\|gpt-6.1-terra\|gpt-6-luna --effort <lvl> --workdir <dir> --prompt <text>` |
 | Codex 返工 | `triplus codex --model <m> --effort <lvl> --workdir <dir> --resume <thread_id> --prompt <feedback>` |
 | 跨平台实时网页看板 | `triplus dashboard` |
-| macOS 原生浮窗 | `triplus hud` / `triplus hud --build` |
-| Windows WPF 浮窗与托盘 / Windows HUD and tray | `triplus hud`，环境检查用 `triplus doctor` |
+| macOS 桌面小组件 / 浮窗 | `triplus hud` / `triplus hud --mode desktop\|floating\|normal` / `triplus hud --build` |
+| Windows WPF 浮窗与托盘 | `triplus hud`，环境检查用 `triplus doctor` |
 | 初始化/查看配置 | `triplus config init` / `triplus config show` |
 
 主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。浮窗使用 `triplus quota --json` 的额度桶和路由建议。刷新失败时先查摘要，勿将上次数据显示为最新额度。受限环境改用网页看板。Offline previews use synthetic data and cannot establish live routing or desktop behavior.

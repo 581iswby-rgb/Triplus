@@ -178,3 +178,22 @@ jobs:
         run: |
           test -x dist/TriplusHUD.app/Contents/MacOS/TriplusHUD
           test -f dist/TriplusHUD.app/Contents/Resources/pylib/triplus/__main__.py
+          widget=dist/TriplusHUD.app/Contents/PlugIns/TriplusWidgetExtension.appex/Contents
+          test -x "$widget/MacOS/TriplusWidgetExtension"
+          PYTHONPATH=src TRIPLUS_WIDGET_BINARY="$widget/MacOS/TriplusWidgetExtension" \
+            python3 -m unittest discover -s tests -p test_widget.py -k test_widget_entry_points
+          test -f "$widget/Info.plist"
+          plutil -lint "$widget/Info.plist"
+          test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$widget/Info.plist")" = com.apple.widgetkit-extension
+      - name: Render both widget sizes offline
+        env:
+          TRIPLUS_WIDGET_CACHE_FILE: ""
+        run: |
+          for size in small medium; do
+            png="dist/$size.png"
+            dist/TriplusHUD.app/Contents/MacOS/TriplusHUD --dump-widget-preview "$png" --widget-family "$size"
+            width=340
+            if [[ "$size" == medium ]]; then width=728; fi
+            sips -g pixelWidth -g pixelHeight "$png" | grep -q "pixelWidth: $width"
+            sips -g pixelHeight "$png" | grep -q "pixelHeight: 340"
+          done

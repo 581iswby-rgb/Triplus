@@ -338,6 +338,7 @@ class WindowsHudTests(unittest.TestCase):
         self.assertEqual(sample["antigravity"]["gemini"]["weekly"]["remaining_pct"], 100)
         self.assertEqual(sample["codex"]["codex"]["weekly"]["remaining_pct"], 0)
 
+    @patch.dict(os.environ, TRIPLUS_WIDGET_CACHE_FILE="")
     def test_quota_json_superset_of_hud_fixture_schema(self):
         """Bidirectional contract: actual collect_snapshot() must satisfy every field used by hud-snapshot.json."""
         sample = json.loads((ROOT / "tests/fixtures/hud-snapshot.json").read_text(encoding="utf-8"))

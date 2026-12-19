@@ -11,16 +11,92 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "schema_version": "1.0",
+    "schema_version": "2.0",
     "binaries": {
         "agy": None,
         "codex": None,
     },
+    "gemini": {
+        "default_family": "gemini-4-neon",
+        "writing_family": "gemini-4-carbon",
+        "lightweight_families": ["gemini-helium", "gemini-4-hydrogen"],
+        "orchestrator_models": {
+            "neon": "gemini-pro-orchestrator-neon",
+            "carbon": "gemini-pro-orchestrator",
+        },
+        "families": {
+            "gemini-4-neon": {
+                "models_by_effort": {
+                    "low": "gemini-4-neon-low",
+                    "medium": "gemini-4-neon-medium",
+                    "high": "gemini-4-neon-high",
+                    "xhigh": "gemini-4-neon-xhigh",
+                },
+                "weight": 100,
+            },
+            "gemini-4-carbon": {
+                "models_by_effort": {
+                    "low": "gemini-4-carbon-low",
+                    "medium": "gemini-4-carbon-medium",
+                    "high": "gemini-4-carbon-high",
+                },
+                "weight": 95,
+            },
+            "gemini-helium": {
+                "models_by_effort": {
+                    "low": "gemini-helium-low",
+                    "medium": "gemini-helium-medium",
+                    "high": "gemini-helium-high",
+                    "xhigh": "gemini-helium-xhigh",
+                },
+                "weight": 70,
+            },
+            "gemini-4-hydrogen": {
+                "models_by_effort": {
+                    "low": "gemini-4-hydrogen-low",
+                    "medium": "gemini-4-hydrogen-medium",
+                    "high": "gemini-4-hydrogen-high",
+                    "xhigh": "gemini-4-hydrogen-xhigh",
+                },
+                "weight": 60,
+            },
+            "gemini-orchestrator": {
+                "models_by_effort": {
+                    "neon": "gemini-pro-orchestrator-neon",
+                    "carbon": "gemini-pro-orchestrator",
+                },
+                "weight": 75,
+            },
+        },
+        "default_effort": "medium",
+        "timeout_seconds": 180,
+        "max_prompt_chars": 64000,
+    },
     "reviewer": {
+        "default_family": "claude-opus-5-5",
+        "fallback_family": "claude-sonnet-5-5",
         "models_by_effort": {
             "low": "claude-opus-5-5-low",
             "medium": "claude-opus-5-5-medium",
             "high": "claude-opus-5-5-high",
+        },
+        "families": {
+            "claude-opus-5-5": {
+                "models_by_effort": {
+                    "low": "claude-opus-5-5-low",
+                    "medium": "claude-opus-5-5-medium",
+                    "high": "claude-opus-5-5-high",
+                },
+                "weight": 100,
+            },
+            "claude-sonnet-5-5": {
+                "models_by_effort": {
+                    "low": "claude-sonnet-5-5-low",
+                    "medium": "claude-sonnet-5-5-medium",
+                    "high": "claude-sonnet-5-5-high",
+                },
+                "weight": 80,
+            },
         },
         "default_effort": "medium",
         "timeout_seconds": 180,
@@ -29,13 +105,42 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "executor": {
         "high_difficulty_model": "gpt-6.3-astra",
         "low_difficulty_model": "gpt-6.1-sol",
+        "vision_model": "gpt-6.1-terra",
+        "lightweight_model": "gpt-6-luna",
         "allowed_models": {
             "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
             "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-6-luna": ["low", "medium", "high", "xhigh", "max"],
+            "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-6-astra": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-6-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
         },
+        "model_weights": {
+            "gpt-6.3-astra": 100,
+            "gpt-6.1-sol": 88,
+            "gpt-6.1-terra": 84,
+            "gpt-6-luna": 76,
+            "gpt-6.2-astra": 45,
+            "gpt-6.2-sol": 40,
+            "gpt-6-astra": 30,
+            "gpt-6-sol": 25,
+            "gpt-5.6-luna": 20,
+        },
+        "downweighted_prefixes": ["gpt-6.2-"],
+        "auto_max_effort": "xhigh",
         "default_effort_by_model": {
             "gpt-6.3-astra": "high",
             "gpt-6.1-sol": "medium",
+            "gpt-6.1-terra": "medium",
+            "gpt-6-luna": "low",
+            "gpt-6.2-astra": "medium",
+            "gpt-6.2-sol": "low",
+            "gpt-6-astra": "medium",
+            "gpt-6-sol": "low",
+            "gpt-5.6-luna": "low",
         },
         "default_sandbox": "workspace-write",
         "timeout_seconds": 600,

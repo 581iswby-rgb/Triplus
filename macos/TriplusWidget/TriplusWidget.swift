@@ -1,0 +1,267 @@
+import Foundation
+import SwiftUI
+import WidgetKit
+
+func adaptiveColor(dark: (CGFloat, CGFloat, CGFloat), light: (CGFloat, CGFloat, CGFloat)) -> Color {
+    Color(nsColor: NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let rgb = isDark ? dark : light
+        return NSColor(srgbRed: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1.0)
+    })
+}
+
+enum TriplusPalette {
+    // Low-saturation 3-depth slate blue (Outer -> Middle -> Inner)
+    static let neonBlue  = adaptiveColor(dark: (0.32, 0.48, 0.69), light: (0.18, 0.31, 0.48)) // #527AB0 / #2E4F7A
+    static let opusBlue  = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.32, 0.46, 0.65)) // #7A9EC7 / #5275A6
+    static let codexBlue = adaptiveColor(dark: (0.68, 0.78, 0.88), light: (0.49, 0.62, 0.77)) // #ADC7E0 / #7D9EC4
+
+    // Muted UI accents & alert tones
+    static let pinAccent = adaptiveColor(dark: (0.48, 0.62, 0.78), light: (0.26, 0.42, 0.62))
+    static let chipBlue  = adaptiveColor(dark: (0.62, 0.74, 0.86), light: (0.29, 0.45, 0.64))
+    static let warning   = adaptiveColor(dark: (0.82, 0.62, 0.38), light: (0.72, 0.47, 0.18))
+    static let critical  = adaptiveColor(dark: (0.80, 0.42, 0.42), light: (0.72, 0.28, 0.28))
+}
+
+// Decode only display fields. Never forward CLI errors, telemetry or account metadata.
+struct WidgetSnapshot: Codable {
+    struct Window: Codable {
+        let remainingPct: Double?
+        let resetIso: Date?
+        var countdown: String?
+
+        // Older offline fixtures only have countdown text. Never cache free-form labels.
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encodeIfPresent(remainingPct, forKey: .remainingPct)
+            try fields.encodeIfPresent(resetIso, forKey: .resetIso)
+        }
+    }
+    struct Bucket: Codable { let fiveHour: Window? }
+    struct Antigravity: Codable {
+        let ok: Bool
+        let gemini: Bucket?
+        let claude: Bucket?
+    }
+    struct Codex: Codable {
+        let ok: Bool
+        let codex: Bucket?
+    }
+
+    let schemaVersion: String
+    let collectedAtUtc: Date?
+    let antigravity: Antigravity
+    let codex: Codex
+
+    var windows: [Window?] {
+        [antigravity.ok ? antigravity.gemini?.fiveHour : nil,
+         antigravity.ok ? antigravity.claude?.fiveHour : nil,
+         codex.ok ? codex.codex?.fiveHour : nil]
+    }
+
+    static let filename = "triplus-widget-snapshot.json"
+    static var groupFile: URL? {
+        guard let id = Bundle.main.object(forInfoDictionaryKey: "TriplusAppGroup") as? String,
+              let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: id),
+              FileManager.default.fileExists(atPath: folder.path) else { return nil }
+        return folder.appendingPathComponent(filename)
+    }
+
+    static func decode(_ data: Data) throws -> WidgetSnapshot {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
+                return date
+            }
+            return try Date.ISO8601FormatStyle().parse(raw)
+        }
+        return try decoder.decode(Self.self, from: data)
+    }
+
+    static func sample(at date: Date) -> Self {
+        func bucket(_ pct: Double, _ minutes: Double) -> Bucket {
+            Bucket(fiveHour: Window(remainingPct: pct, resetIso: date.addingTimeInterval(minutes * 60)))
+        }
+        return Self(schemaVersion: "1.0", collectedAtUtc: date,
+                    antigravity: Antigravity(ok: true, gemini: bucket(86, 138), claude: bucket(65, 38)),
+                    codex: Codex(ok: true, codex: bucket(42, 66)))
+    }
+}
+
+struct QuotaEntry: TimelineEntry {
+    let date: Date
+    let snapshot: WidgetSnapshot?
+
+    var staleAt: Date? { snapshot?.collectedAtUtc?.addingTimeInterval(20 * 60) }
+
+    var status: String? {
+        guard let staleAt else { return "未知" }
+        return date >= staleAt ? "过期" : nil
+    }
+}
+
+struct QuotaWidgetView: View {
+    @Environment(\.widgetFamily) private var widgetFamily
+    let entry: QuotaEntry
+    var previewFamily: WidgetFamily?
+    private var family: WidgetFamily { previewFamily ?? widgetFamily }
+    private let names = ["Neon", "Opus", "Codex"]
+    private let colors = [TriplusPalette.neonBlue, TriplusPalette.opusBlue, TriplusPalette.codexBlue]
+
+    private func statusColor(_ window: WidgetSnapshot.Window?, index: Int) -> Color {
+        guard let window else { return TriplusPalette.critical }
+        if let pct = window.remainingPct {
+            if pct <= 10 { return TriplusPalette.critical }
+            if pct <= 20 { return TriplusPalette.warning }
+        }
+        return colors[index]
+    }
+
+    var body: some View {
+        if let snapshot = entry.snapshot, snapshot.windows.contains(where: { $0?.remainingPct != nil }) {
+            let windows = snapshot.windows
+            if family == .systemSmall {
+                VStack(spacing: 4) {
+                    rings(windows, width: 7)
+                    HStack(spacing: 2) {
+                        ForEach(0..<3) { i in
+                            VStack(spacing: 1) {
+                                Text(names[i]).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                percentage(windows[i])
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing: 16) {
+                    rings(windows, width: 10).frame(maxWidth: 124)
+                    VStack(spacing: 11) {
+                        ForEach(0..<3) { i in
+                            HStack(spacing: 6) {
+                                Circle().fill(statusColor(windows[i], index: i)).frame(width: 8, height: 8).widgetAccentable()
+                                Text(names[i]).font(.system(size: 14, weight: .medium))
+                                Spacer(minLength: 2)
+                                percentage(windows[i])
+                                countdown(windows[i]).frame(width: 64, alignment: .trailing)
+                            }
+                        }
+                        HStack {
+                            Text(entry.status.map { "数据" + $0 } ?? "更新于")
+                            Spacer()
+                            if let time = snapshot.collectedAtUtc { Text(time, style: .time) }
+                        }
+                        .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } else {
+            VStack(spacing: 6) {
+                Image(systemName: "chart.pie").font(.title).widgetAccentable()
+                Text("Triplus").font(.headline)
+                Text("打开 Triplus HUD\n刷新额度").font(.caption).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+        }
+    }
+
+    private func percentage(_ window: WidgetSnapshot.Window?) -> some View {
+        Text(window?.remainingPct.map { "\(Int(min(100, max(0, $0)).rounded()))%" } ?? "—")
+            .font(.system(size: 16, weight: .semibold, design: .rounded))
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+    }
+
+    private func countdown(_ window: WidgetSnapshot.Window?) -> some View {
+        Group {
+            if let reset = window?.resetIso {
+                if reset > entry.date {
+                    Text(timerInterval: entry.date...reset, countsDown: true)
+                        .multilineTextAlignment(.trailing)
+                } else {
+                    Text("待刷新")
+                }
+            } else if let label = window?.countdown, !label.isEmpty {
+                Text(label)
+            } else {
+                Text(window?.remainingPct == 100 ? "满额" : "—")
+            }
+        }
+        .font(.system(size: 12)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+        .foregroundStyle(.secondary)
+    }
+
+    private func rings(_ windows: [WidgetSnapshot.Window?], width: CGFloat) -> some View {
+        ZStack {
+            ForEach(0..<3) { i in
+                let progress = min(1, max(0, (windows[i]?.remainingPct ?? 0) / 100))
+                let color = statusColor(windows[i], index: i)
+                ZStack {
+                    Circle().stroke(color.opacity(0.18), lineWidth: width)
+                    if progress > 0 {
+                        Circle().trim(from: 0, to: progress)
+                            .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                            .rotationEffect(.degrees(-90)).widgetAccentable()
+                    }
+                }
+                .padding(width / 2 + CGFloat(i) * (width + 3))
+            }
+            Text(family == .systemSmall ? entry.status ?? "5h" : "5h")
+                .font(.system(size: family == .systemSmall ? 11 : 14, weight: .semibold, design: .rounded))
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+#if WIDGET_EXTENSION
+struct QuotaProvider: TimelineProvider {
+    func placeholder(in context: Context) -> QuotaEntry {
+        let now = Date()
+        return QuotaEntry(date: now, snapshot: .sample(at: now))
+    }
+
+    private func load() -> QuotaEntry {
+        let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent(WidgetSnapshot.filename)
+        for url in [WidgetSnapshot.groupFile, cache].compactMap({ $0 }) {
+            if let data = try? Data(contentsOf: url), let snapshot = try? WidgetSnapshot.decode(data) {
+                return QuotaEntry(date: Date(), snapshot: snapshot)
+            }
+        }
+        return QuotaEntry(date: Date(), snapshot: nil)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (QuotaEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : load())
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<QuotaEntry>) -> Void) {
+        let entry = load()
+        var entries = [entry]
+        if let staleAt = entry.staleAt, staleAt > entry.date {
+            entries.append(QuotaEntry(date: staleAt, snapshot: entry.snapshot))
+        }
+        completion(Timeline(entries: entries, policy: .after(entry.date.addingTimeInterval(15 * 60))))
+    }
+}
+
+struct TriplusQuotaWidget: Widget {
+    let kind = "io.github.triplus.hud.widget.quota"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: QuotaProvider()) { entry in
+            QuotaWidgetView(entry: entry)
+                .containerBackground(.fill.tertiary, for: .widget)
+        }
+        .configurationDisplayName("Triplus 额度")
+        .description("查看 Neon、Opus 和 Codex 的 5 小时剩余额度。")
+        .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+@main
+struct TriplusWidgetBundle: WidgetBundle {
+    var body: some Widget { TriplusQuotaWidget() }
+}
+#endif

@@ -12,7 +12,18 @@ class ConfigTests(unittest.TestCase):
     def test_default_config_locks_models_and_sandbox(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = load_config(Path(td) / "nonexistent.json")
-            self.assertEqual(sorted(cfg["executor"]["allowed_models"].keys()), ["gpt-6.1-sol", "gpt-6.3-astra"])
+            self.assertEqual(cfg["schema_version"], "2.0")
+            self.assertEqual(cfg["gemini"]["default_family"], "gemini-4-neon")
+            self.assertEqual(cfg["gemini"]["writing_family"], "gemini-4-carbon")
+            self.assertIn("claude-opus-5-5", cfg["reviewer"]["families"])
+            self.assertIn("claude-sonnet-5-5", cfg["reviewer"]["families"])
+            cx_models = cfg["executor"]["allowed_models"]
+            for expected in ("gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6.2-astra", "gpt-6.2-sol"):
+                self.assertIn(expected, cx_models)
+            weights = cfg["executor"]["model_weights"]
+            self.assertGreater(weights["gpt-6.3-astra"], weights["gpt-6.2-astra"])
+            self.assertGreater(weights["gpt-6.1-sol"], weights["gpt-6.2-sol"])
+            self.assertGreater(weights["gpt-6-luna"], weights["gpt-6.2-astra"])
             self.assertEqual(cfg["executor"]["default_sandbox"], "workspace-write")
             self.assertEqual(cfg["quota"]["warn_threshold_pct"], 20.0)
 

@@ -1,27 +1,44 @@
 ---
 name: triplus
 description: >-
-  Three-tier AI orchestration skill (Triplus): Claude Opus 5.5 on Antigravity
-  audits direction, tone, and high-risk deliverables; Gemini 4 Neon supervises,
-  routes by difficulty and real-time quota, and independently verifies outputs;
-  local Codex Plus executes directly in workspace-write sandbox using
-  gpt-6.3-astra (high difficulty) or gpt-6.1-sol (low difficulty / low-quota
-  fallback). Also provides real-time concentric-ring quota dashboards (in-chat
-  Generative UI card, cross-platform loopback web dashboard, and native macOS
-  and Windows HUDs). Use when the user invokes Triplus, asks Neon to supervise Codex
-  Plus execution, requests Opus 5.5 direction/tone gating with Codex execution,
-  or asks to inspect agent remaining quotas / open the Triplus HUD or dashboard.
+  Three-family AI orchestration skill (Triplus) spanning all available Gemini,
+  Claude, and Codex models with dynamic reasoning-effort assessment and real-time
+  quota routing: Gemini prefers 4 Neon by default and 4 Carbon for writing/prose
+  tasks (with Helium, 4 Hydrogen, and Orchestrator as options); Claude covers
+  Opus 5.5 (high-risk/final gates) and Sonnet 5.5 (lighter reviews and low-quota
+  fallback); local Codex CLI executes in workspace-write sandbox across all
+  visible models (preferring gpt-6.3-astra, gpt-6.1-sol, gpt-6.1-terra, gpt-6-luna,
+  with the gpt-6.2-* series explicitly downweighted). Also provides real-time
+  concentric-ring quota dashboards (in-chat Generative UI card, cross-platform
+  loopback web dashboard, and native macOS desktop widget/HUD and Windows HUD).
+  Use when the user invokes Triplus, asks to route across Gemini/Claude/Codex
+  models, requests Claude direction/tone gating with Codex execution, delegates
+  writing tasks to Gemini 4 Carbon, or inspects quotas / opens the Triplus HUD.
 ---
 
-# Triplus：三方分层协同与实时额度监管工作流
+# Triplus：三族全模型协同、动态思考评估与实时额度监管工作流
 
-## 角色定位
+## 角色定位与三族偏好
 
-- **审核层（Antigravity · Claude Opus 5.5）**：负责审核方向、基调、边界红线与重大交付终审；严格只读（`--mode plan`），不直接修改项目文件。
-- **监管与验收层（Antigravity · Gemini 4 Neon，即当前主控）**：负责任务分级、采集实时额度、选择执行模型与推理档位、下发带红线的执行单、核查独立文件改动快照与 diff 并亲自执行验收。
-- **执行层（本机 Codex CLI）**：在目标项目目录内直接动手实现与运行本地测试；默认强制 `workspace-write` 沙箱，模型白名单默认锁定为 **`gpt-6.3-astra`**（高难）与 **`gpt-6.1-sol`**（低难及低额度降级兜底），可通过 `~/.config/triplus/config.json` 自定义。
+- **监管与编排层（Antigravity · Gemini 全系列）**：
+  - **默认主力偏好**：**Gemini 4 Neon**（`low` / `medium` / `high` / `xhigh`），负责任务拆解、动态路由评估、工程监工与独立验收。
+  - **文字/文档/报告/润色偏好**：**Gemini 4 Carbon**（`low` / `medium` / `high`），负责长文起草、技术报告、说明文档与中文质感精修（可通过 `triplus gemini --task-type writing` 调用）。
+  - **轻量/节能/多步编排备选**：**Gemini Helium**、**Gemini 4 Hydrogen**（简单任务或 Gemini 桶偏低时节能降级）及 **Orchestrator (Neon / Carbon)**。
+- **审核与把关层（Antigravity · Claude 全系列）**：
+  - **高难/架构/高风险首尾门禁**：首选 **Claude Opus 5.5**（`low` / `medium` / `high`）。
+  - **中轻度评审与低额度降级**：纳入 **Claude Sonnet 5.5**（`low` / `medium` / `high`）；严格只读（`--mode plan`），不直接修改项目文件。
+- **执行层（本机 Codex CLI 全可见模型）**：
+  - 默认强制 `workspace-write` 沙箱，纳入全部可见 Codex 模型并按偏好权重排序：
+    - **高权重主力**：`gpt-6.3-astra`（高难旗舰）、`gpt-6.1-sol`（常规与降级主力）、`gpt-6.1-terra`（视觉 / GUI / Computer Use 专长）、`gpt-6-luna`（极简与低额度轻量兜底）。
+    - **调低权重（`6.2` 系列）**：`gpt-6.2-astra`、`gpt-6.2-sol` 保留可用但权重显式压低，常规路由不主动优先选用。
+    - **低权重历史兼容**：`gpt-6-astra`、`gpt-6-sol`、`gpt-5.6-luna`（仅显式指定或兜底使用）。
+- **思考强度（Reasoning Effort）原则**：不再固定写死，统一由主控评估任务类型、等级、复杂度与三端实时额度后通过 `triplus route --task-type <type> --tier <T1|T2|T3> [--complexity <lvl>]` 计算决定（Codex 自动路由默认封顶 `xhigh`，不自动触发 `ultra`/`persistent`）。
+- **工程最小完整改动纪律（吸收 Ponytail，仅作用于工程/代码任务；纯文字/报告任务豁免，仍由 Gemini 4 Carbon 保持自然文风）**：
+  1. **先读透再求简**：动手前先列出受影响的调用方、测试、配置与可能破坏的契约；绝不用“小 diff”掩盖“没读完上下文”。
+  2. **6 级最小完整改动阶梯**（停在第一级站得住的解）：① 是否需要存在（YAGNI：砍掉无人要求的开关/抽象/预留壳子）→ ② 复用本仓现有代码 → ③ 标准库/平台原生特性 → ④ 已有依赖 → ⑤ 一行清晰代码 → ⑥ 最小完整实现。改 Bug 必须 `grep` 全部调用方并在共享根因处修一次。
+  3. **绝不削减的底线**：信任边界输入校验、防丢数据错误处理、安全防护、硬件/平台校准、用户明确要求项，以及非平凡新逻辑的 1 个失败即报错的精准检查；有已知上限的刻意简化标一行 `shortcut: <上限>, <何时升级>`。
 
-> 详细分级细则、额度降级阈值、配置项与原生 `swarm` 备用通道见 [routing-and-gates.md](./references/routing-and-gates.md)。
+> 详细全模型目录、权重配置、降级阈值与原生 `swarm` 备用通道见 [routing-and-gates.md](./references/routing-and-gates.md)。
 
 ---
 
@@ -45,16 +62,18 @@ triplus doctor
 
 ---
 
-## 一、快速入口：查看剩余额度与可视化同心圆环看板
+## 一、快速入口：查看额度、动态评估路由与可视化看板
 
-### 1. 读取双端实时额度（零推理消耗）
+### 1. 读取双端实时额度与评估本次模型组合（零推理消耗）
 
 ```bash
 triplus quota --json
+triplus route --task-type code --tier T2                      # 结合实时额度计算三族模型与思考强度
+triplus route --task-type writing --tier T2 --no-quota
 ```
 
 - 文本摘要：`triplus quota --summary`；状态栏简报：`triplus quota --compact-bar`。
-- **口径说明**：两端接口均按官方额度桶计量（Neon 对应 Antigravity Gemini 桶，Opus 对应 Claude/GPT 桶，Codex 多个模型共享 Codex 限额池），向用户汇报时须如实区分。
+- **口径说明**：两端接口均按官方 3 个额度桶计量（Antigravity Gemini 桶覆盖 4 Neon / 4 Carbon / Helium / 4 Hydrogen / Orchestrator；Claude/GPT 桶覆盖 Opus 5.5 / Sonnet 5.5；Codex 共享池覆盖全部 Codex 模型），向用户汇报时须如实区分。
 
 ### 2. 展示可视化同心圆环看板
 
@@ -76,45 +95,59 @@ triplus quota --json
 
 ---
 
-## 二、任务分级与自适应路由矩阵
+## 二、任务分级与三族自适应路由矩阵
 
-Neon 派发任何任务前，先运行 `triplus quota --json`，再按以下矩阵定级（细则见 [routing-and-gates.md](./references/routing-and-gates.md)）：
+派发任何任务前，先由主控判断任务类型与等级，再运行 `triplus route --task-type <type> --tier <T1|T2|T3>`（内部联动 `triplus quota --json`）按实时额度定模定档（细则见 [routing-and-gates.md](./references/routing-and-gates.md)）：
 
-| 级别 | 典型场景 | Opus 5.5 审核门禁 | Codex 执行模型与思考深度 | 沙箱默认 |
-|---|---|---|---|---|
-| **T1 简单/常规** | 单文件小改、文案润色、简单脚本、明确小 bug 修复 | **跳过** | `gpt-6.1-sol`（`low` / `medium`） | `workspace-write` |
-| **T2 中等/工程实现** | 多文件功能开发、模块重构、数据处理/分析、技术方案 | **开局单门禁**（`effort=medium`） | 默认 `gpt-6.3-astra`（`medium` / `high`）；若 Codex 剩余 `< 20%`，提示用户并酌情降级 `gpt-6.1-sol`（`high`） | `workspace-write` |
-| **T3 高难/架构/高风险** | 架构选型、复杂算法/科研复现、跨模块大改、高风险/正式交付 | **首尾双门禁**（`effort=high`，开局定调 + 交付终审） | `gpt-6.3-astra`（`high` / `xhigh`） | `workspace-write` |
+| 维度 | Gemini 主控/文字层 | Claude 审核层 | Codex 执行层（`6.2` 系列降权） |
+|---|---|---|---|
+| **T1 简单/常规** | 通用 `4 Neon (low)`；文字 `4 Carbon (low)`；低额节能可选 `Helium / 4 Hydrogen` | 默认**跳过**（轻查可选 `Sonnet 5.5 (low)`） | 首选 `gpt-6.1-sol (low/medium)`；极简/低额可选 `gpt-6-luna (low)` |
+| **T2 中等/工程实现** | 通用 `4 Neon (medium/high)`；文字 `4 Carbon (medium)` | 开局单门禁：默认 `Opus 5.5 (medium)`；Claude 桶 `<20%` 或轻审降级 `Sonnet 5.5 (medium)` | 工程首选 `gpt-6.3-astra (medium/high)`；视觉/GUI 选 `gpt-6.1-terra`；Codex `<20%` 降级 `gpt-6.1-sol (high)` |
+| **T3 高难/架构/高风险** | 通用 `4 Neon (high/xhigh)`；长篇报告/终稿 `4 Carbon (high)`；复杂编排备选 `Orchestrator` | 首尾双门禁：`Opus 5.5 (high)`；预警线收紧为开局单门禁（`medium`）或改用 `Sonnet 5.5` | 旗舰首选 `gpt-6.3-astra (high/xhigh)`；自动评估封顶 `xhigh` |
 
 > 凡涉及前提存疑、需求歧义、重大基调取舍或不可逆风险，无论改动规模大小，至少按 **T2** 执行开局审核。
 
 ---
 
-## 三、标准执行流程（Neon 主控）
+## 三、标准执行流程（Gemini 主控）
 
-### 步骤 1：前置核查与额度快照
+### 步骤 1：前置核查、YAGNI 划界与路由计算
 1. 确认目标项目工作目录（禁止传入根目录、主目录或 `~/.ssh`、`~/.codex`、`~/.gemini` 等敏感路径，脚本内置强制拦截）。
-2. 运行 `triplus quota --json`，确认两端状态并判定 T1 / T2 / T3。
+2. 工程任务先通读受影响文件与调用方，排除 YAGNI 冗余范围；再运行 `triplus route --task-type <general|code|writing|vision|review> --tier <T1|T2|T3> [--complexity <low|medium|high|extreme>] --json` 确定本次三族模型与思考强度。
 
-### 步骤 2：Claude Opus 5.5 开局审核（T2 / T3 必做）
+### 步骤 2：Claude 开局审核（T2 / T3 必做）
 
 ```bash
-triplus opus \
+triplus claude \
   --stage kickoff \
+  --model opus \
   --effort medium \
   --workdir "<目标项目目录>" \
   --prompt "<任务目标、约束、拟定方向与上下文>"
 ```
 
+- `triplus opus` 保留为完全兼容别名；低额度或轻审可传 `--model sonnet`（即 `claude-sonnet-5-5`）。
 - 检查 `review.verdict`：
-  - `approved`：记录 `conversation_id`（T3 终审复用）、`direction_summary`、`tone_and_style`、`guardrails`、`required_checks`；
+  - `approved`：记录 `conversation_id`（T3 终审复用）、`direction_summary`、`tone_and_style`、`guardrails`、`required_checks` 及工程任务可删减项 `yagni_cuts`；
   - `revise`：按 `revision_requests` 修订方案后复审；
-  - `block`：**立即停止派发 Codex**，向用户汇报风险并请示确认。
+  - `block`：**立即停止派发执行层**，向用户汇报风险并请示确认。
 - 若 `fallback_recommended: true`，按 [routing-and-gates.md](./references/routing-and-gates.md) 启用原生 `swarm` 备用审核通道。
 
-### 步骤 3：Neon 派发 Codex 执行（直接动手）
+### 步骤 3A：文字/文档/润色委派（优先 Gemini 4 Carbon）
 
-将 Opus 审定的方向、基调、红线与验收项显式写入派发指令：
+涉及长篇报告、技术方案正文、文档润色或中文质感精修时，优先委派 `gemini-4-carbon`（思考强度按篇幅与复杂度评估选 `low` / `medium` / `high`；文字任务豁免 Ponytail 代码压缩风）：
+
+```bash
+triplus gemini \
+  --task-type writing \
+  --effort medium \
+  --workdir "<目标项目目录>" \
+  --prompt "<写作目标、受众、语气约束与结构要求>"
+```
+
+### 步骤 3B：工程/代码/视觉任务派发 Codex 执行
+
+将审定的方向、红线、验收项与 Ponytail 工程约束（先查调用方、走最小完整改动阶梯、修共享根因、零多余抽象、非平凡逻辑留 1 个精准测试、刻意取舍写 `shortcut:` 注释）写入派发指令（默认按高权重选 `gpt-6.3-astra` / `gpt-6.1-sol` / `gpt-6.1-terra` / `gpt-6-luna`，`gpt-6.2-*` 系列权重调低）：
 
 ```bash
 triplus codex \
@@ -122,17 +155,17 @@ triplus codex \
   --effort high \
   --sandbox workspace-write \
   --workdir "<目标项目目录>" \
-  --prompt "<任务范围、Opus 审定基调与红线、预期交付与自测要求>"
+  --prompt "<任务范围、审定基调与红线、最小完整改动要求与自测要求>"
 ```
 
-- 严禁绕过白名单或未经人工确认传入 `--sandbox danger-full-access --allow-danger-full-access`。
+- 严禁未经人工确认传入 `--sandbox danger-full-access --allow-danger-full-access`。
 
-### 步骤 4：Neon 监工审查与独立验收（核心职责）
-**严禁直接轻信 Codex 的完成声明。** Neon 必须独立执行：
-1. 检查 `triplus codex` 输出的 `file_changes` 与 `git` 摘要，确认无越界修改、无垃圾残留。
-2. 对照 Opus 的 `guardrails` 与 `required_checks` 审查关键改动。
+### 步骤 4：主控监工审查与独立验收（核心职责）
+**严禁直接轻信执行层的完成声明。** 主控必须独立执行：
+1. 检查 `triplus codex` 输出的 `file_changes` 与 `git` 摘要，核查是否引入多余抽象、重复拷贝或越界残留。
+2. 按 **`Correct → Safe → Scale → Tested → Fast → Lean`** 顺序对照 `guardrails` 与 `required_checks` 审查改动。
 3. **亲自运行独立测试、构建或视觉/数据复算验证**。
-4. 若未通过：用返回的 `thread_id` 定向返工（同一子任务最多自动返工 2 轮；超过 2 轮或发现前提冲突，升级至 `triplus opus --stage drift` 或回报用户）：
+4. 若未通过：用返回的 `thread_id` 定向返工（同一子任务最多自动返工 2 轮；超过 2 轮或发现前提冲突，升级至 `triplus claude --stage drift` 或回报用户）：
    ```bash
    triplus codex \
      --model gpt-6.3-astra \
@@ -142,11 +175,12 @@ triplus codex \
      --prompt "<缺陷复现证据、失败检查项与修复要求>"
    ```
 
-### 步骤 5：Claude Opus 5.5 交付终审（T3 必做）
+### 步骤 5：Claude 交付终审（T3 必做）
 
 ```bash
-triplus opus \
+triplus claude \
   --stage final \
+  --model opus \
   --effort high \
   --conversation "<kickoff_conversation_id>" \
   --workdir "<目标项目目录>" \
@@ -154,7 +188,7 @@ triplus opus \
   --prompt "请对照开局方向、基调与红线，结合独立验证证据给出最终交付审核结论。"
 ```
 
-仅当终审返回 `verdict: "approved"` 后再正式交付；否则返工或向用户透明报告剩余风险。
+终审按 `Correct → Safe → Scale → Tested → Fast → Lean` 且“无具体复现案例不报虚警”输出结论；仅当返回 `verdict: "approved"` 后再正式交付。
 
 ### 步骤 6：透明汇报
-最终向用户说明：任务分级（T1/T2/T3）、实际参与模型与档位、Opus 审阅结论、Codex 实际改动清单、Neon 独立验证命令与结果，以及任何低额度降级或未验证边界。
+最终向用户说明：任务类型与分级（T1/T2/T3）、实际参与的三族模型与思考强度、Claude 审阅结论、实际改动清单与独立验证结果；结尾用 1–2 行明确交代**跳过/未做项**以及**未验证边界与需知风险**。
