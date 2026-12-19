@@ -253,10 +253,14 @@ def _cmd_hud(args: argparse.Namespace) -> int:
             return proc.returncode
         candidates.insert(0, root / "dist" / "TriplusHUD.app")
 
+    mode = getattr(args, "mode", None)
     for c in candidates:
         if c and c.is_dir():
-            subprocess.run(["open", str(c)], check=False)
-            print(f"已启动 TriplusHUD: {c}")
+            cmd = ["open", "-n", str(c)]
+            if mode in ("desktop", "floating", "normal"):
+                cmd.extend(["--args", f"--{mode}"])
+            subprocess.run(cmd, check=False)
+            print(f"已启动 TriplusHUD: {c}" + (f" (mode={mode})" if mode else ""))
             return 0
     print("未找到已编译的 TriplusHUD.app，可运行 `triplus hud --build` 一键编译并启动。")
     return 1
@@ -357,8 +361,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.set_defaults(func=_cmd_dashboard)
 
     # hud
-    p_h = sub.add_parser("hud", help="启动 Windows WPF 浮窗" if sys.platform == "win32" else "构建或启动原生 macOS 桌面浮窗 TriplusHUD.app")
+    p_h = sub.add_parser("hud", help="启动 Windows WPF 浮窗" if sys.platform == "win32" else "构建或启动原生 macOS 桌面浮窗/桌面小组件 TriplusHUD.app")
     p_h.add_argument("--build", action="store_true", help="先编译再启动")
+    p_h.add_argument("--mode", choices=["desktop", "floating", "normal"], help="macOS 窗口层级：desktop（桌面小组件层）/ floating（置顶浮窗）/ normal（普通窗口）")
     p_h.set_defaults(func=_cmd_hud)
 
     # config

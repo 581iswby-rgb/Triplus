@@ -42,7 +42,7 @@ flowchart LR
 - **Concentric-ring quota dashboards** (outer **Neon**, middle **Opus**, inner **Codex**, with `5h` / `Weekly` toggle):
   - **In-chat Generative UI card**: `triplus quota --html -`
   - **Cross-platform local web dashboard** (`127.0.0.1` loopback-only with `Host` header validation & strict CSP): `triplus dashboard`
-  - **Native macOS floating HUD + menu bar badge** (SwiftUI + AppKit, self-contained bundle with 25s subprocess timeout & clean shutdown): `triplus hud --build`
+  - **Native macOS desktop widget / floating HUD + menu bar badge** (SwiftUI + AppKit, self-contained bundle with Desktop Widget layer pinned to wallpaper below app windows, `.stationary` across Mission Control/Show Desktop, position lock, right-click context menu, opt-in LaunchAgent login start, and 25s subprocess timeout): `triplus hud --build` / `triplus hud --mode desktop`
   - **Windows native WPF floating HUD + system tray (`NotifyIcon`, Preview — CI configured, pending first Windows CI run)**: zero-SDK PowerShell 5.1/7 + built-in `.NET Framework` WPF, low-saturation 3-shade blue concentric rings, 25s `taskkill /T /F` timeout (`triplus hud`)
 - **Antigravity Plugin + Skill ready**: includes valid `plugin.json`, SVG icon, and portable `skills/triplus/SKILL.md`.
 
@@ -124,8 +124,9 @@ triplus quota --json
 # 2. Launch the cross-platform loopback concentric-ring web dashboard
 triplus dashboard
 
-# 3. Launch the native floating concentric-ring HUD (macOS or Windows)
+# 3. Launch the native concentric-ring HUD (macOS defaults to Desktop Widget layer; supports --mode desktop|floating|normal)
 triplus hud
+triplus hud --mode desktop
 
 # 4. Run a read-only Opus 5.5 kickoff review gate
 triplus opus --stage kickoff --effort medium --workdir ./my-project --prompt "Review architecture..."

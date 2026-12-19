@@ -148,19 +148,98 @@ enum QuotaWindowMode: String {
     case weekly = "weekly"
 }
 
+enum HUDLayerMode: String, CaseIterable {
+    case desktop = "desktop"
+    case floating = "floating"
+    case normal = "normal"
+
+    var title: String {
+        switch self {
+        case .desktop: return "桌面小组件（贴壁纸）"
+        case .floating: return "置顶浮窗"
+        case .normal: return "普通窗口"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .desktop: return "desktopcomputer"
+        case .floating: return "pin.fill"
+        case .normal: return "pin.slash"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .desktop: return "桌面小组件层（贴壁纸、永在应用下方；点击切置顶浮窗）"
+        case .floating: return "置顶浮窗（悬浮于所有窗口上方；点击切普通层）"
+        case .normal: return "普通窗口层（点击切桌面小组件层）"
+        }
+    }
+
+    var next: HUDLayerMode {
+        switch self {
+        case .desktop: return .floating
+        case .floating: return .normal
+        case .normal: return .desktop
+        }
+    }
+}
+
+enum LaunchAgentManager {
+    static let label = "io.github.triplus.hud"
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static func isEnabled() -> Bool {
+        FileManager.default.fileExists(atPath: plistURL.path)
+    }
+
+    static func setEnabled(_ enabled: Bool) throws {
+        let fm = FileManager.default
+        if !enabled {
+            if fm.fileExists(atPath: plistURL.path) {
+                try fm.removeItem(at: plistURL)
+            }
+            return
+        }
+        guard let execPath = Bundle.main.executablePath, !execPath.isEmpty else {
+            throw NSError(domain: label, code: 1, userInfo: [NSLocalizedDescriptionKey: "无法定位当前 TriplusHUD 可执行文件路径"])
+        }
+        let dir = plistURL.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [execPath],
+            "RunAtLoad": true,
+            "KeepAlive": false,
+            "ProcessType": "Interactive",
+        ]
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: plistURL, options: .atomic)
+    }
+}
+
 // MARK: - Portable Runner Discovery & ViewModel
 
 final class TriplusStore: ObservableObject {
     @Published var snapshot: QuotaSnapshot?
     @Published var isLoading: Bool = false
     @Published var lastError: String?
-    @Published var isPinned: Bool = true
+    @Published var layerMode: HUDLayerMode = .desktop
+    @Published var isPositionLocked: Bool = false
+    @Published var isLoginItemEnabled: Bool = false
     @Published var isCompact: Bool = false
     @Published var windowMode: QuotaWindowMode = .fiveHour
     @Published var refreshIntervalMinutes: Int = 5
 
     var onStatusBarUpdate: ((String) -> Void)?
-    var onTogglePin: ((Bool) -> Void)?
+    var onLayerModeChanged: ((HUDLayerMode) -> Void)?
+    var onPositionLockChanged: ((Bool) -> Void)?
+    var onResetPositionRequested: (() -> Void)?
     var onResizeRequested: ((Bool) -> Void)?
     var onHideRequested: (() -> Void)?
     var onQuitRequested: (() -> Void)?
@@ -175,8 +254,12 @@ final class TriplusStore: ObservableObject {
         if savedInterval > 0 || UserDefaults.standard.object(forKey: "TriplusRefreshMinutes") != nil {
             self.refreshIntervalMinutes = savedInterval
         }
-        if UserDefaults.standard.object(forKey: "TriplusPinned") != nil {
-            self.isPinned = UserDefaults.standard.bool(forKey: "TriplusPinned")
+        if let rawLayer = UserDefaults.standard.string(forKey: "TriplusLayerMode"),
+           let parsedLayer = HUDLayerMode(rawValue: rawLayer) {
+            self.layerMode = parsedLayer
+        }
+        if UserDefaults.standard.object(forKey: "TriplusPositionLocked") != nil {
+            self.isPositionLocked = UserDefaults.standard.bool(forKey: "TriplusPositionLocked")
         }
         if UserDefaults.standard.object(forKey: "TriplusCompact") != nil {
             self.isCompact = UserDefaults.standard.bool(forKey: "TriplusCompact")
@@ -185,6 +268,7 @@ final class TriplusStore: ObservableObject {
            let parsed = QuotaWindowMode(rawValue: rawWin) {
             self.windowMode = parsed
         }
+        self.isLoginItemEnabled = LaunchAgentManager.isEnabled()
     }
 
     func startAutoRefresh() {
@@ -207,16 +291,53 @@ final class TriplusStore: ObservableObject {
         UserDefaults.standard.set(mode.rawValue, forKey: "TriplusWindowMode")
     }
 
-    func togglePin() {
-        isPinned.toggle()
-        UserDefaults.standard.set(isPinned, forKey: "TriplusPinned")
-        onTogglePin?(isPinned)
+    func setLayerMode(_ mode: HUDLayerMode) {
+        layerMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "TriplusLayerMode")
+        onLayerModeChanged?(mode)
+    }
+
+    func cycleLayerMode() {
+        setLayerMode(layerMode.next)
+    }
+
+    func setPositionLocked(_ locked: Bool) {
+        isPositionLocked = locked
+        UserDefaults.standard.set(locked, forKey: "TriplusPositionLocked")
+        onPositionLockChanged?(locked)
+    }
+
+    func togglePositionLock() {
+        setPositionLocked(!isPositionLocked)
+    }
+
+    func toggleLoginItem() {
+        let next = !isLoginItemEnabled
+        do {
+            try LaunchAgentManager.setEnabled(next)
+            isLoginItemEnabled = LaunchAgentManager.isEnabled()
+        } catch {
+            lastError = "设置登录自启失败: \(error.localizedDescription)"
+            isLoginItemEnabled = LaunchAgentManager.isEnabled()
+        }
     }
 
     func toggleCompact() {
         isCompact.toggle()
         UserDefaults.standard.set(isCompact, forKey: "TriplusCompact")
         onResizeRequested?(isCompact)
+    }
+
+    func loadSnapshotFromFile(_ path: String) -> Bool {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let decoded = try? JSONDecoder().decode(QuotaSnapshot.self, from: data) else {
+            return false
+        }
+        snapshot = decoded
+        isLoading = false
+        lastError = nil
+        onStatusBarUpdate?(decoded.compactBar)
+        return true
     }
 
     func cancelActiveProcess() {
@@ -700,10 +821,10 @@ struct TriplusHUDView: View {
                 Spacer(minLength: 4)
 
                 iconButton(
-                    symbol: store.isPinned ? "pin.fill" : "pin.slash",
-                    active: store.isPinned,
-                    help: store.isPinned ? "置顶浮窗（点击切普通层）" : "普通桌面层（点击切置顶）"
-                ) { store.togglePin() }
+                    symbol: store.layerMode.symbol,
+                    active: store.layerMode != .normal,
+                    help: store.layerMode.helpText
+                ) { store.cycleLayerMode() }
 
                 iconButton(
                     symbol: store.isCompact ? "rectangle.expand.vertical" : "rectangle.compress.vertical",
@@ -730,15 +851,7 @@ struct TriplusHUDView: View {
 
                 if !store.isCompact {
                     Menu {
-                        Section("自动刷新") {
-                            Button(store.refreshIntervalMinutes == 1 ? "✓ 每 1 分钟" : "每 1 分钟") { store.setRefreshInterval(1) }
-                            Button(store.refreshIntervalMinutes == 5 ? "✓ 每 5 分钟" : "每 5 分钟") { store.setRefreshInterval(5) }
-                            Button(store.refreshIntervalMinutes == 15 ? "✓ 每 15 分钟" : "每 15 分钟") { store.setRefreshInterval(15) }
-                            Button(store.refreshIntervalMinutes == 0 ? "✓ 仅手动" : "仅手动") { store.setRefreshInterval(0) }
-                        }
-                        Divider()
-                        Button("收起到菜单栏") { store.onHideRequested?() }
-                        Button("退出 Triplus HUD") { store.onQuitRequested?() }
+                        menuControls()
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.system(size: 10.5))
@@ -816,6 +929,13 @@ struct TriplusHUDView: View {
 
                         Spacer(minLength: 4)
 
+                        if store.isPositionLocked {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9))
+                                .foregroundColor(.secondary)
+                                .help("位置已锁定")
+                        }
+
                         Text("\(shortTime(snap.collectedAtLocal)) · \(store.refreshIntervalMinutes > 0 ? "\(store.refreshIntervalMinutes)m" : "手动")")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.secondary)
@@ -843,9 +963,47 @@ struct TriplusHUDView: View {
         .background(VisualEffectBackground())
         .overlay(
             RoundedRectangle(cornerRadius: 16)
-                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                .stroke(Color.primary.opacity(store.layerMode == .desktop ? 0.16 : 0.14), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 16))
+        .contextMenu {
+            menuControls()
+        }
+    }
+
+    @ViewBuilder
+    private func menuControls() -> some View {
+        Section("窗口层级") {
+            ForEach(HUDLayerMode.allCases, id: \.self) { mode in
+                Button(store.layerMode == mode ? "✓ \(mode.title)" : mode.title) {
+                    store.setLayerMode(mode)
+                }
+            }
+        }
+        Divider()
+        Button(store.isPositionLocked ? "✓ 锁定桌面位置" : "锁定桌面位置") {
+            store.togglePositionLock()
+        }
+        Button("重置到右上角") {
+            store.onResetPositionRequested?()
+        }
+        Button(store.isCompact ? "切换展开模式" : "切换精简模式") {
+            store.toggleCompact()
+        }
+        Divider()
+        Section("自动刷新") {
+            Button(store.refreshIntervalMinutes == 1 ? "✓ 每 1 分钟" : "每 1 分钟") { store.setRefreshInterval(1) }
+            Button(store.refreshIntervalMinutes == 5 ? "✓ 每 5 分钟" : "每 5 分钟") { store.setRefreshInterval(5) }
+            Button(store.refreshIntervalMinutes == 15 ? "✓ 每 15 分钟" : "每 15 分钟") { store.setRefreshInterval(15) }
+            Button(store.refreshIntervalMinutes == 0 ? "✓ 仅手动" : "仅手动") { store.setRefreshInterval(0) }
+        }
+        Divider()
+        Button(store.isLoginItemEnabled ? "✓ 登录时自动启动" : "登录时自动启动") {
+            store.toggleLoginItem()
+        }
+        Divider()
+        Button("收起到菜单栏") { store.onHideRequested?() }
+        Button("退出 Triplus HUD") { store.onQuitRequested?() }
     }
 
     @ViewBuilder
@@ -904,11 +1062,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private var hostingView: NSHostingView<TriplusHUDView>!
     private var previewOutPath: String?
+    private var snapshotFilePath: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let args = CommandLine.arguments
         if let idx = args.firstIndex(of: "--dump-preview"), idx + 1 < args.count {
             previewOutPath = args[idx + 1]
+        }
+        if let idx = args.firstIndex(of: "--snapshot-json"), idx + 1 < args.count {
+            snapshotFilePath = args[idx + 1]
         }
         if args.contains("--compact") {
             store.isCompact = true
@@ -920,13 +1082,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if args.contains("--5h") {
             store.windowMode = .fiveHour
         }
+        var requestedLayer: HUDLayerMode? = nil
+        if args.contains("--desktop") {
+            requestedLayer = .desktop
+            store.layerMode = .desktop
+        } else if args.contains("--floating") {
+            requestedLayer = .floating
+            store.layerMode = .floating
+        } else if args.contains("--normal") {
+            requestedLayer = .normal
+            store.layerMode = .normal
+        }
+        if args.contains("--lock") {
+            store.isPositionLocked = true
+        } else if args.contains("--unlock") {
+            store.isPositionLocked = false
+        }
 
         if previewOutPath == nil, let bundleID = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             if running.count > 1 {
                 DistributedNotificationCenter.default().post(
                     name: Notification.Name("io.github.triplus.hud.show"),
-                    object: nil
+                    object: requestedLayer?.rawValue
                 )
                 NSApp.terminate(nil)
                 return
@@ -935,8 +1113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         DistributedNotificationCenter.default().addObserver(
             self,
-            selector: #selector(handleShowNotification),
+            selector: #selector(handleShowNotification(_:)),
             name: Notification.Name("io.github.triplus.hud.show"),
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
 
@@ -944,6 +1128,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupStatusBar()
         bindStore()
         store.startAutoRefresh()
+
+        if let snapPath = snapshotFilePath, store.loadSnapshotFromFile(snapPath) {
+            self.resizePanelToFit(animated: false)
+            if let outPath = self.previewOutPath {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    self.capturePreview(to: outPath)
+                    NSApp.terminate(nil)
+                }
+            }
+            return
+        }
 
         store.refresh { [weak self] in
             guard let self = self else { return }
@@ -978,26 +1173,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
+        panel.canHide = false
         panel.delegate = self
         panel.contentView = hostingView
 
-        applyWindowLevel(pinned: store.isPinned)
+        applyPositionLock(locked: store.isPositionLocked)
+        applyWindowLevel(mode: store.layerMode)
         panel.orderFrontRegardless()
     }
 
-    private func defaultOrigin(for size: NSSize) -> NSPoint {
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: "TriplusPosX") != nil && defaults.object(forKey: "TriplusPosY") != nil {
-            let saved = NSPoint(x: defaults.double(forKey: "TriplusPosX"), y: defaults.double(forKey: "TriplusPosY"))
-            if let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(saved) }) {
-                let vf = screen.visibleFrame
-                let clampedX = min(max(saved.x, vf.minX + 8), vf.maxX - size.width - 8)
-                let clampedY = min(max(saved.y, vf.minY + 8), vf.maxY - size.height - 8)
-                return NSPoint(x: clampedX, y: clampedY)
-            }
-        }
+    private func topRightOrigin(for size: NSSize) -> NSPoint {
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let vf = screen.visibleFrame
             return NSPoint(x: vf.maxX - size.width - 20, y: vf.maxY - size.height - 20)
@@ -1005,14 +1191,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return NSPoint(x: 100, y: 100)
     }
 
-    private func applyWindowLevel(pinned: Bool) {
-        if pinned {
+    private func clampedOrigin(_ point: NSPoint, for size: NSSize) -> NSPoint {
+        let probe = NSPoint(x: point.x + size.width * 0.5, y: point.y + size.height * 0.5)
+        let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(probe) })
+            ?? NSScreen.screens.first(where: { $0.visibleFrame.contains(point) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        guard let vf = screen?.visibleFrame else { return point }
+        let clampedX = min(max(point.x, vf.minX + 8), vf.maxX - size.width - 8)
+        let clampedY = min(max(point.y, vf.minY + 8), vf.maxY - size.height - 8)
+        return NSPoint(x: clampedX, y: clampedY)
+    }
+
+    private func defaultOrigin(for size: NSSize) -> NSPoint {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "TriplusPosX") != nil && defaults.object(forKey: "TriplusPosY") != nil {
+            let saved = NSPoint(x: defaults.double(forKey: "TriplusPosX"), y: defaults.double(forKey: "TriplusPosY"))
+            return clampedOrigin(saved, for: size)
+        }
+        return topRightOrigin(for: size)
+    }
+
+    private func applyPositionLock(locked: Bool) {
+        panel.isMovable = !locked
+        panel.isMovableByWindowBackground = !locked
+    }
+
+    private func applyWindowLevel(mode: HUDLayerMode) {
+        switch mode {
+        case .desktop:
+            panel.isFloatingPanel = false
+            panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            panel.orderFrontRegardless()
+        case .floating:
+            panel.isFloatingPanel = true
             panel.level = .floating
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        } else {
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            panel.orderFrontRegardless()
+        case .normal:
+            panel.isFloatingPanel = false
             panel.level = .normal
             panel.collectionBehavior = [.managed]
+            panel.orderFrontRegardless()
         }
+    }
+
+    private func resetPositionToDefault() {
+        UserDefaults.standard.removeObject(forKey: "TriplusPosX")
+        UserDefaults.standard.removeObject(forKey: "TriplusPosY")
+        let origin = topRightOrigin(for: panel.frame.size)
+        panel.setFrameOrigin(origin)
+        UserDefaults.standard.set(origin.x, forKey: "TriplusPosX")
+        UserDefaults.standard.set(origin.y, forKey: "TriplusPosY")
     }
 
     private func resizePanelToFit(animated: Bool) {
@@ -1025,6 +1256,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         frame.size = fitting
         frame.origin.y = topY - fitting.height
         frame.origin.x = rightX - fitting.width
+        frame.origin = clampedOrigin(frame.origin, for: fitting)
         panel.setFrame(frame, display: true, animate: animated)
     }
 
@@ -1043,8 +1275,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onStatusBarUpdate = { [weak self] text in
             self?.statusItem.button?.title = text
         }
-        store.onTogglePin = { [weak self] pinned in
-            self?.applyWindowLevel(pinned: pinned)
+        store.onLayerModeChanged = { [weak self] mode in
+            self?.applyWindowLevel(mode: mode)
+        }
+        store.onPositionLockChanged = { [weak self] locked in
+            self?.applyPositionLock(locked: locked)
+        }
+        store.onResetPositionRequested = { [weak self] in
+            self?.resetPositionToDefault()
         }
         store.onResizeRequested = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
@@ -1059,18 +1297,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func handleShowNotification() {
+    @objc private func handleShowNotification(_ note: Notification) {
+        if let raw = note.object as? String, let requested = HUDLayerMode(rawValue: raw) {
+            store.setLayerMode(requested)
+        }
         panel.orderFrontRegardless()
         store.refresh()
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        let clamped = clampedOrigin(panel.frame.origin, for: panel.frame.size)
+        if clamped != panel.frame.origin {
+            panel.setFrameOrigin(clamped)
+        }
     }
 
     @objc private func statusItemClicked(_ sender: AnyObject?) {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             let menu = NSMenu()
-            menu.addItem(withTitle: panel.isVisible ? "隐藏浮窗" : "显示浮窗", action: #selector(togglePanelVisibility), keyEquivalent: "")
+            menu.addItem(withTitle: panel.isVisible ? "隐藏看板" : "显示看板", action: #selector(togglePanelVisibility), keyEquivalent: "")
             menu.addItem(withTitle: "立即刷新额度", action: #selector(triggerRefresh), keyEquivalent: "r")
             menu.addItem(NSMenuItem.separator())
-            menu.addItem(withTitle: store.isPinned ? "切换为普通桌面层" : "切换为置顶浮窗", action: #selector(triggerTogglePin), keyEquivalent: "")
+
+            let desktopItem = menu.addItem(withTitle: HUDLayerMode.desktop.title, action: #selector(selectDesktopMode), keyEquivalent: "")
+            desktopItem.state = store.layerMode == .desktop ? .on : .off
+            let floatingItem = menu.addItem(withTitle: HUDLayerMode.floating.title, action: #selector(selectFloatingMode), keyEquivalent: "")
+            floatingItem.state = store.layerMode == .floating ? .on : .off
+            let normalItem = menu.addItem(withTitle: HUDLayerMode.normal.title, action: #selector(selectNormalMode), keyEquivalent: "")
+            normalItem.state = store.layerMode == .normal ? .on : .off
+
+            menu.addItem(NSMenuItem.separator())
+            let lockItem = menu.addItem(withTitle: "锁定桌面位置", action: #selector(triggerTogglePositionLock), keyEquivalent: "")
+            lockItem.state = store.isPositionLocked ? .on : .off
+            menu.addItem(withTitle: "重置到右上角", action: #selector(triggerResetPosition), keyEquivalent: "")
+            let loginItem = menu.addItem(withTitle: "登录时自动启动", action: #selector(triggerToggleLoginItem), keyEquivalent: "")
+            loginItem.state = store.isLoginItemEnabled ? .on : .off
+
             menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: "退出 Triplus HUD", action: #selector(triggerQuit), keyEquivalent: "q")
             statusItem.menu = menu
@@ -1086,7 +1348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel.orderOut(nil)
         } else {
             resizePanelToFit(animated: false)
-            panel.orderFrontRegardless()
+            applyWindowLevel(mode: store.layerMode)
             store.refresh()
         }
     }
@@ -1097,8 +1359,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func triggerTogglePin() {
-        store.togglePin()
+    @objc private func selectDesktopMode() {
+        store.setLayerMode(.desktop)
+    }
+
+    @objc private func selectFloatingMode() {
+        store.setLayerMode(.floating)
+    }
+
+    @objc private func selectNormalMode() {
+        store.setLayerMode(.normal)
+    }
+
+    @objc private func triggerTogglePositionLock() {
+        store.togglePositionLock()
+    }
+
+    @objc private func triggerResetPosition() {
+        resetPositionToDefault()
+    }
+
+    @objc private func triggerToggleLoginItem() {
+        store.toggleLoginItem()
     }
 
     @objc private func triggerQuit() {

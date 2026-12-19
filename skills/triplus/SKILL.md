@@ -63,10 +63,11 @@ triplus quota --json
   2. 使用原生 `write_file` 写入当前会话 `<Artifact Directory Path>/triplus_quota_dashboard.html`（设置 `UserFacing: true, RequestFeedback: false`）；
   3. 在回复中用 `<agent-embed src="file:///<Artifact Directory Path>/triplus_quota_dashboard.html"></agent-embed>` 内嵌展示。
 - **Windows WPF 浮窗与托盘 / Windows HUD and tray**：执行 `triplus hud`。主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。语言模式受限时使用 `triplus quota --summary` 或 `triplus dashboard`。离屏预览仅验证渲染，不代表桌面交互已验收。
-- **macOS 原生桌面浮窗 + 菜单栏小卡片**：
+- **macOS 原生桌面小组件 / 浮窗 + 菜单栏小卡片**（默认贴壁纸桌面小组件层，支持右键/菜单切换「桌面小组件 / 置顶浮窗 / 普通窗口」、锁定位置与可选登录自启）：
   ```bash
-  triplus hud          # 启动已构建的 TriplusHUD.app
-  triplus hud --build  # 首次一键编译并启动
+  triplus hud                 # 启动已构建的 TriplusHUD.app
+  triplus hud --mode desktop  # 启动或热切至桌面小组件层（可选 floating / normal）
+  triplus hud --build         # 首次一键编译并启动
   ```
 - **跨平台（macOS / Linux / Windows）本机实时刷新网页看板**（仅监听 `127.0.0.1`）：
   ```bash
