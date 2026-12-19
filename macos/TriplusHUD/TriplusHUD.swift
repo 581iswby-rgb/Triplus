@@ -1516,7 +1516,7 @@ struct TriplusHUD {
                                            previewFamily: small ? .systemSmall : .systemMedium,
                                            theme: theme ?? .slate)
                     .padding(16)
-                    .frame(width: small ? 170 : 364, height: 170)
+                    .frame(width: small ? 164 : 344, height: 164)
                     .background(.background, in: RoundedRectangle(cornerRadius: 24))
                     .environment(\.colorScheme, dark ? .dark : .light)
                 let renderer = ImageRenderer(content: view)

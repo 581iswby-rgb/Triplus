@@ -45,7 +45,7 @@ All visible models across **Gemini**, **Claude**, and **Codex** are evaluated to
   - **In-chat Generative UI card**: `triplus quota --html -`
   - **Cross-platform local web dashboard** (`127.0.0.1` loopback-only with `Host` header validation & strict CSP): `triplus dashboard`
   - **Native macOS desktop widget / floating HUD + menu bar badge** (SwiftUI + AppKit, self-contained bundle with Desktop Widget layer pinned to wallpaper below app windows, `.stationary` across Mission Control/Show Desktop, position lock, right-click context menu, opt-in LaunchAgent login start, and 25s subprocess timeout): `triplus hud --build` / `triplus hud --mode desktop`
-  - **Windows native WPF floating HUD + system tray (`NotifyIcon`, Preview — CI configured, pending first Windows CI run)**: zero-SDK PowerShell 5.1/7 + built-in `.NET Framework` WPF, low-saturation 3-shade blue concentric rings, 25s `taskkill /T /F` timeout (`triplus hud`)
+  - **Windows native WPF floating HUD + system tray (`NotifyIcon`, Preview)**: zero-SDK PowerShell 5.1/7 + built-in `.NET Framework` WPF, five adaptive ring palettes, 25s `taskkill /T /F` timeout (`triplus hud`)
 - **Antigravity Plugin + Skill ready**: includes valid `plugin.json`, SVG icon, and portable `skills/triplus/SKILL.md`.
 
 ---
@@ -92,7 +92,7 @@ Previews use sample data by default. Adding `--snapshot-json FILE` loads a quota
 
 ### Windows 浮窗（Preview）/ Windows HUD (Preview)
 
-当前验证状态：**macOS 已验证 / Windows CI 已配置、待首次运行 / Windows 11 & 10 实体桌面未实测**。主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。Windows 11 is the primary target; Windows 10 compatibility is untested ([Windows 10 lifecycle](https://learn.microsoft.com/en-us/lifecycle/products/windows-10-home-and-pro) ended October 2025).
+**Windows 11 ARM64 单屏桌面验证已通过。** Windows 11 is the primary target; Windows 10 compatibility is untested ([Windows 10 lifecycle](https://learn.microsoft.com/en-us/lifecycle/products/windows-10-home-and-pro) ended October 2025).
 
 From the checkout in Windows PowerShell 5.1 or PowerShell 7, run `.\scripts\install.ps1`.
 The installer attempts a user-level editable install, registers the skill and initializes
@@ -109,13 +109,13 @@ User configuration, run history and the Python package are preserved.
 
 运行 `triplus hud` 打开三阶蓝同心圆环。外、中、内环依次为 Neon、Opus、Codex。可切换 5 小时或周限、完整或紧凑、置顶及刷新频率。关闭按钮收起到托盘，左键托盘图标切换显隐，右键可退出。偏好保存在 `%LOCALAPPDATA%\triplus\hud-prefs.json`。
 
-The HUD follows the Windows app theme. Drag the panel to move it. The tray menu offers manual refresh and 1, 5 or 15 minute intervals. If scripts are restricted, use `triplus quota --summary` or `triplus dashboard`.
+The HUD follows the Windows app theme. Choose **配色主题** from the HUD’s `...` menu or the tray menu for 雾蓝 (slate, default), 松青 (sage), 石墨 (graphite), 暮紫 (plum), or 三色 (triband). You can also launch with `triplus hud --palette sage`. The HUD remembers your choice. Drag the panel to move it. The tray menu offers manual refresh and 1, 5 or 15 minute intervals. If scripts are restricted, use `triplus quota --summary` or `triplus dashboard`.
 
 #### Windows 验证范围 / Windows Verification Scope
 
 | 本机与 CI / Local and CI checks | 未实测 / Desktop gaps | 实机确认 / On-device checklist |
 |---|---|---|
-| macOS 本机运行离线单测，检查脚本编码和 XAML 结构。Local tests cover offline behavior, encoding and XML. | Windows 11/10 实体桌面交互未实测。Physical desktop interaction is unverified. | 确认托盘显隐和退出、拖拽、置顶、主题切换、跨屏 DPI 与位置恢复。Check tray, drag, pin, theme and mixed-DPI displays. |
+| Windows 11 ARM64 单屏实测通过。Live single-screen checks passed at 100% and 125% scaling, including tray controls, dragging, pinning and position restoration. | Windows x64、多屏混合 DPI 和在线 CLI 采集尚未验证。Windows x64, mixed-DPI multi-monitor setups and live online CLI collection remain unverified. | 在 Windows 上复测新增的配色菜单和重启恢复。Verify the new palette menu and persistence after restart. |
 | Windows Server CI 配置了双版本脚本解析、安装卸载、中文编码和四张离屏 PNG 检查。Check the workflow run for actual results. | 离屏图由测试快照生成，不是桌面实拍。Offscreen previews use fixture data. No desktop capture or live quota is involved. | 确认 Defender、SmartScreen 与下载来源标记 (MotW)。Review source and policy before considering [Unblock-File](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/unblock-file) for a trusted file. |
 
 离线预览示例 / Offline preview from the repository root

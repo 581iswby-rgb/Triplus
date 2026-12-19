@@ -236,7 +236,7 @@ class WindowsConfigurationTests(unittest.TestCase):
             script = Path(td) / "TriplusHUD.ps1"
             os.environ["TRIPLUS_WIN_HUD_SCRIPT"] = str(script)
             with patch("builtins.print"):
-                self.assertEqual(cli._cmd_hud(Mock()), 1)
+                self.assertEqual(cli._cmd_hud(Mock(palette=None)), 1)
             launch.assert_not_called()
             script.touch()
             ps = Path(td) / "System32/WindowsPowerShell/v1.0/powershell.exe"
@@ -246,19 +246,23 @@ class WindowsConfigurationTests(unittest.TestCase):
                 subprocess.TimeoutExpired(cmd="powershell", timeout=1.5),
                 0,
             ]
-            self.assertEqual(cli._cmd_hud(Mock()), 0)
+            self.assertEqual(cli._cmd_hud(Mock(palette=None)), 0)
             self.assertEqual(launch.call_args.args[0], [str(ps), "-NoProfile", "-STA", "-File", str(script.resolve())])
             passed_py = launch.call_args.kwargs["env"]["TRIPLUS_HUD_PYTHON"]
             self.assertTrue(Path(passed_py).is_absolute(), passed_py)
 
+            launch.return_value.wait.side_effect = None
+            launch.return_value.wait.return_value = 0
+            self.assertEqual(cli.main(["hud", "--palette", "sage"]), 0)
+            self.assertEqual(launch.call_args.args[0][-2:], ["-Palette", "sage"])
+
             # ConstrainedLanguage (exit 2) must print visible fallback guidance and return 2
             import io
             from contextlib import redirect_stdout
-            launch.return_value.wait.side_effect = None
             launch.return_value.wait.return_value = 2
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc_constrained = cli._cmd_hud(Mock())
+                rc_constrained = cli._cmd_hud(Mock(palette=None))
             self.assertEqual(rc_constrained, 2)
             self.assertIn("triplus quota --summary", buf.getvalue())
             self.assertIn("triplus dashboard", buf.getvalue())
@@ -267,7 +271,7 @@ class WindowsConfigurationTests(unittest.TestCase):
             launch.return_value.wait.return_value = 1
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
-                rc_fail = cli._cmd_hud(Mock())
+                rc_fail = cli._cmd_hud(Mock(palette=None))
             self.assertEqual(rc_fail, 1)
             self.assertIn("exit 1", buf2.getvalue())
 
@@ -299,6 +303,18 @@ class WindowsHudTests(unittest.TestCase):
         self.assertLess(self.script.index("LanguageMode"), self.script.index("Add-Type"))
         self.assertIn("FullLanguage", self.script)
         self.assertIn("exit 2", self.script)
+
+    def test_hud_palette_menu_and_preferences(self):
+        self.assertIn("[ValidateSet('slate','sage','graphite','plum','triband')][string]$Palette", self.script)
+        for key, label in (("slate", "雾蓝"), ("sage", "松青"), ("graphite", "石墨"),
+                           ("plum", "暮紫"), ("triband", "三色")):
+            self.assertIn(f"{key} = @{{ label = '{label}'", self.script)
+        self.assertIn("$menu.Items.Add('配色主题')", self.script)
+        self.assertIn("palette = $state.palette", self.script)
+        self.assertIn("$palettes.Contains($prefs.palette)", self.script)
+        self.assertIn("$state.palette = $prefs.palette", self.script)
+        self.assertLess(self.script.index("        Restore-Preferences"), self.script.index("$state.palette = $Palette"))
+        self.assertIn("if ($Palette) { Save-Preferences }", self.script)
 
     def test_hud_xaml_and_palette(self):
         match = re.search(r"\$xaml\s*=\s*@'\r\n(.*?)\r\n'@", self.script, re.S)

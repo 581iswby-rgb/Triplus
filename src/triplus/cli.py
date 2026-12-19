@@ -244,6 +244,7 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def _cmd_hud(args: argparse.Namespace) -> int:
+    palette = getattr(args, "palette", None)
     if sys.platform == "win32":
         override = os.environ.get("TRIPLUS_WIN_HUD_SCRIPT")
         script = Path(override).expanduser() if override else _repo_root() / "windows/TriplusHUD/TriplusHUD.ps1"
@@ -262,8 +263,11 @@ def _cmd_hud(args: argparse.Namespace) -> int:
                 python = python.resolve()
             except OSError:
                 pass
+            cmd = [str(ps), "-NoProfile", "-STA", "-File", str(script.resolve())]
+            if palette:
+                cmd.extend(["-Palette", palette])
             proc = subprocess.Popen(
-                [str(ps), "-NoProfile", "-STA", "-File", str(script.resolve())],
+                cmd,
                 env={**os.environ, "TRIPLUS_HUD_PYTHON": str(python)},
                 encoding="utf-8", errors="replace", **windows_subprocess_kwargs(),
             )
@@ -312,7 +316,6 @@ def _cmd_hud(args: argparse.Namespace) -> int:
         candidates.insert(0, root / "dist" / "TriplusHUD.app")
 
     mode = getattr(args, "mode", None)
-    palette = getattr(args, "palette", None)
     for c in candidates:
         if c and c.is_dir():
             cmd = ["open", "-n", str(c)]
@@ -457,7 +460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_h = sub.add_parser("hud", help="启动 Windows WPF 浮窗" if sys.platform == "win32" else "构建或启动原生 macOS 桌面浮窗/桌面小组件 TriplusHUD.app")
     p_h.add_argument("--build", action="store_true", help="先编译再启动")
     p_h.add_argument("--mode", choices=["desktop", "floating", "normal"], help="macOS 窗口层级：desktop（桌面小组件层）/ floating（置顶浮窗）/ normal（普通窗口）")
-    p_h.add_argument("--palette", choices=["slate", "sage", "graphite", "plum", "triband"], help="macOS 浮窗配色主题")
+    p_h.add_argument("--palette", choices=["slate", "sage", "graphite", "plum", "triband"], help="桌面浮窗配色主题（macOS 与 Windows）")
     p_h.set_defaults(func=_cmd_hud)
 
     # config

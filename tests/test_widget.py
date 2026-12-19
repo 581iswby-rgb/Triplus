@@ -82,6 +82,19 @@ class WidgetTests(unittest.TestCase):
         main = re.search(r"^(\w+) T _main$", subprocess.check_output(["nm", binary], text=True), re.M)
         self.assertEqual(int(section[1], 16) + delta, int(main[1], 16))
 
+    def test_widget_single_line_layout(self):
+        source = (ROOT / "macos/TriplusWidget/TriplusWidget.swift").read_text(encoding="utf-8")
+        small, medium = source.split("if family == .systemSmall {", 1)[1].split("} else {", 1)
+        self.assertRegex(small, r"Text\(names\[i\]\).*\s+\.lineLimit\(1\)\.minimumScaleFactor\(0.85\)")
+        self.assertIn("percentage(windows[i]).minimumScaleFactor(0.75)", small)
+        self.assertIn("rings(windows, width: 9).frame(maxWidth: 108)", medium)
+        self.assertIn("countdown(windows[i]).frame(width: 52", medium)
+        fixed = ".fixedSize(horizontal: true, vertical: false)"
+        self.assertIn(".lineLimit(1)" + fixed, medium.split("Spacer(minLength:", 1)[0])
+        self.assertIn("percentage(windows[i]) " + fixed, " ".join(medium.split()))
+        percentage = medium.split("private func percentage", 1)[1].split("private func countdown", 1)[0]
+        self.assertIn(".monospacedDigit().lineLimit(1)", percentage)
+
     def test_widget_themes(self):
         source = (ROOT / "macos/TriplusWidget/TriplusWidget.swift").read_text(encoding="utf-8")
         themes = ["slate", "sage", "graphite", "plum", "triband"]

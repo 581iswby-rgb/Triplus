@@ -210,23 +210,26 @@ struct QuotaWidgetView: View {
                         ForEach(0..<3) { i in
                             VStack(spacing: 1) {
                                 Text(names[i]).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-                                percentage(windows[i])
+                                    .lineLimit(1).minimumScaleFactor(0.85)
+                                percentage(windows[i]).minimumScaleFactor(0.75)
                             }
                             .frame(maxWidth: .infinity)
                         }
                     }
                 }
             } else {
-                HStack(spacing: 16) {
-                    rings(windows, width: 10).frame(maxWidth: 124)
+                HStack(spacing: 12) {
+                    rings(windows, width: 9).frame(maxWidth: 108)
                     VStack(spacing: 11) {
                         ForEach(0..<3) { i in
-                            HStack(spacing: 6) {
-                                Circle().fill(statusColor(windows[i], index: i)).frame(width: 8, height: 8).widgetAccentable()
-                                Text(names[i]).font(.system(size: 14, weight: .medium))
-                                Spacer(minLength: 2)
+                            HStack(spacing: 5) {
+                                Circle().fill(statusColor(windows[i], index: i)).frame(width: 7, height: 7).widgetAccentable()
+                                Text(names[i]).font(.system(size: 13.5, weight: .medium))
+                                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 4)
                                 percentage(windows[i])
-                                countdown(windows[i]).frame(width: 64, alignment: .trailing)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                countdown(windows[i]).frame(width: 52, alignment: .trailing)
                             }
                         }
                         HStack {
@@ -250,8 +253,8 @@ struct QuotaWidgetView: View {
 
     private func percentage(_ window: WidgetSnapshot.Window?) -> some View {
         Text(window?.remainingPct.map { "\(Int(min(100, max(0, $0)).rounded()))%" } ?? "—")
-            .font(.system(size: 16, weight: .semibold, design: .rounded))
-            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+            .font(.system(size: family == .systemSmall ? 16 : 15, weight: .semibold, design: .rounded))
+            .monospacedDigit().lineLimit(1)
     }
 
     private func countdown(_ window: WidgetSnapshot.Window?) -> some View {
@@ -269,7 +272,7 @@ struct QuotaWidgetView: View {
                 Text(window?.remainingPct == 100 ? "满额" : "—")
             }
         }
-        .font(.system(size: 12)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+        .font(.system(size: 11.5)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85)
         .foregroundStyle(.secondary)
     }
 

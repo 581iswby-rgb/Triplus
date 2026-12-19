@@ -138,6 +138,12 @@ jobs:
             foreach ($theme in 'dark','light') {
               $png = "previews/$mode-$theme.png"
               $options = if ($mode -eq 'Compact') { @('-Compact','-Weekly') } else { @('-Expanded','-FiveHour') }
+              $color = if ($theme -eq 'dark') { '#527AB0' } else { '#2E4F7A' }
+              if ($mode -eq 'Compact') {
+                $color = if ($theme -eq 'dark') { '#4D9170' } else { '#30598F' }
+                $palette = if ($theme -eq 'dark') { 'sage' } else { 'triband' }
+                $options += @('-Palette', $palette)
+              }
               powershell.exe -NoProfile -STA -File $hud -DumpPreview $png -SnapshotJson $fixture -Theme $theme @options
               if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $png)) { throw "Missing $png" }
               $file = (Resolve-Path $png).Path
@@ -148,12 +154,11 @@ jobs:
                 $expected = if ($mode -eq 'Compact') { '248x139' } else { '332x198' }
                 if ("$($image.Width)x$($image.Height)" -ne $expected) { throw "Incorrect dimensions $png" }
                 if ($image.GetPixel(20,20).A -eq 0) { throw "Empty preview $png" }
-                $color = if ($theme -eq 'dark') { '#527AB0' } else { '#2E4F7A' }
-                $blue = [Drawing.ColorTranslator]::FromHtml($color).ToArgb()
+                $outerArc = [Drawing.ColorTranslator]::FromHtml($color).ToArgb()
                 $found = $false
                 for ($y = 32; $y -lt 80; $y++) {
                   for ($x = 40; $x -lt 90; $x++) {
-                    if ($image.GetPixel($x,$y).ToArgb() -eq $blue) { $found = $true; break }
+                    if ($image.GetPixel($x,$y).ToArgb() -eq $outerArc) { $found = $true; break }
                   }
                   if ($found) { break }
                 }
@@ -192,8 +197,8 @@ jobs:
           for size in small medium; do
             png="dist/$size.png"
             dist/TriplusHUD.app/Contents/MacOS/TriplusHUD --dump-widget-preview "$png" --widget-family "$size"
-            width=340
-            if [[ "$size" == medium ]]; then width=728; fi
+            width=328
+            if [[ "$size" == medium ]]; then width=688; fi
             sips -g pixelWidth -g pixelHeight "$png" | grep -q "pixelWidth: $width"
-            sips -g pixelHeight "$png" | grep -q "pixelHeight: 340"
+            sips -g pixelHeight "$png" | grep -q "pixelHeight: 328"
           done

@@ -3,6 +3,7 @@ param(
     [string]$DumpPreview, [string]$SnapshotJson,
     [switch]$Compact, [switch]$Expanded, [switch]$Weekly, [switch]$FiveHour,
     [ValidateSet('dark','light')][string]$Theme,
+    [ValidateSet('slate','sage','graphite','plum','triband')][string]$Palette,
     [switch]$CheckOnly
 )
 
@@ -26,7 +27,7 @@ $icon = $null
 $eventId = 'Triplus.HUD.UserPreferenceChanged'
 $source = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'src'
 $state = @{
-    small = $false; week = $false; pinned = $true; minutes = 5
+    small = $false; week = $false; pinned = $true; minutes = 5; palette = 'slate'
     snapshot = $null; status = ''; next = [datetime]::MaxValue
 }
 
@@ -163,18 +164,43 @@ function Get-HudTheme {
     return 'dark'
 }
 
+$palettes = [ordered]@{
+    slate = @{ label = '雾蓝'
+        dark = @{ rings = @('#527AB0','#7A9EC7','#ADC7E0'); active = '#364B65'; accent = '#B5D2EE' }
+        light = @{ rings = @('#2E4F7A','#5275A6','#7D9EC4'); active = '#CDDEF2'; accent = '#365C8D' }
+    }
+    sage = @{ label = '松青'
+        dark = @{ rings = @('#4D9170','#75B08F','#A8D1B8'); active = '#2C4639'; accent = '#9AC7AB' }
+        light = @{ rings = @('#2B6B4D','#4D8C6B','#7AB08F'); active = '#CBE6D6'; accent = '#387A59' }
+    }
+    graphite = @{ label = '石墨'
+        dark = @{ rings = @('#858C99','#ABB2BF','#D1D6E0'); active = '#393E47'; accent = '#C2C9D6' }
+        light = @{ rings = @('#454D59','#707885','#9EA6B3'); active = '#DCE0E8'; accent = '#575E6B' }
+    }
+    plum = @{ label = '暮紫'
+        dark = @{ rings = @('#8266AD','#A38AC7','#C7B3E0'); active = '#423557'; accent = '#BAA3D9' }
+        light = @{ rings = @('#5E408A','#8063A8','#A68CC9'); active = '#DFD3F0'; accent = '#6E4F99' }
+    }
+    triband = @{ label = '三色'
+        dark = @{ rings = @('#5785BF','#9E7DC2','#6BAD8F'); active = '#364B65'; accent = '#94B3D6' }
+        light = @{ rings = @('#30598F','#78549E','#3D8263'); active = '#CDDEF2'; accent = '#4A73A3' }
+    }
+}
+
 function Set-Colors {
-    if ((Get-HudTheme) -eq 'light') {
-        $script:colors = @{
-            rings = @('#2E4F7A','#5275A6','#7D9EC4'); warn = '#B8782E'; critical = '#B84747'
+    $mode = Get-HudTheme
+    $tones = $palettes[$state.palette][$mode]
+    if ($mode -eq 'light') {
+        $script:colors = $tones + @{
+            warn = '#B8782E'; critical = '#B84747'
             paper = '#F7F9FC'; edge = '#CFD9E6'; ink = '#17283D'; muted = '#54657C'
-            tile = '#E8EDF4'; active = '#CDDEF2'; accent = '#365C8D'
+            tile = '#E8EDF4'
         }
     } else {
-        $script:colors = @{
-            rings = @('#527AB0','#7A9EC7','#ADC7E0'); warn = '#D19E61'; critical = '#CC6B6B'
+        $script:colors = $tones + @{
+            warn = '#D19E61'; critical = '#CC6B6B'
             paper = '#181F2A'; edge = '#394656'; ink = '#EBF1FA'; muted = '#ADBCCF'
-            tile = '#283240'; active = '#364B65'; accent = '#B5D2EE'
+            tile = '#283240'
         }
     }
 }
@@ -336,6 +362,7 @@ function Update-Hud {
     if ($notifyIcon) {
         $notifyIcon.Text = 'Triplus · N {0} · O {1} · C {2}' -f $labels[0], $labels[1], $labels[2]
         $pinItem.Checked = $state.pinned
+        foreach ($item in $paletteItems) { $item.Checked = $state.palette -eq $item.Tag }
         foreach ($item in $rateItems) { $item.Checked = $state.minutes -eq $item.Tag }
     }
 }
@@ -454,7 +481,7 @@ function Save-Preferences {
     try {
         $prefs = @{
             left = $window.Left; top = $window.Top; small = $state.small; week = $state.week
-            pinned = $state.pinned; minutes = $state.minutes
+            pinned = $state.pinned; minutes = $state.minutes; palette = $state.palette
         }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($prefsFile))
         [IO.File]::WriteAllText($prefsFile, ($prefs | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
@@ -467,6 +494,9 @@ function Restore-Preferences {
         $prefs = [IO.File]::ReadAllText($prefsFile) | ConvertFrom-Json
         foreach ($key in 'small','week','pinned') {
             if ($prefs.$key -is [bool]) { $state[$key] = $prefs.$key }
+        }
+        if ($prefs.palette -is [string] -and $palettes.Contains($prefs.palette)) {
+            $state.palette = $prefs.palette
         }
         if ($null -ne $prefs.minutes -and $prefs.minutes -in @(0,1,5,15)) { $state.minutes = [int]$prefs.minutes }
         if ($null -ne $prefs.left -and $null -ne $prefs.top) {
@@ -532,6 +562,15 @@ function Toggle-Pin {
     Save-Preferences
 }
 
+function Update-Appearance {
+    Set-Colors
+    $oldIcon = $script:icon
+    $script:icon = New-RingIcon
+    $notifyIcon.Icon = $icon
+    $oldIcon.Dispose()
+    Update-Hud
+}
+
 function Initialize-Tray {
     $script:menu = [Windows.Forms.ContextMenuStrip]::new()
     $toggle = $menu.Items.Add('显示 / 隐藏浮窗')
@@ -540,6 +579,18 @@ function Initialize-Tray {
     $refreshItem.add_Click({ Start-Refresh })
     $script:pinItem = $menu.Items.Add('置顶')
     $pinItem.add_Click({ Toggle-Pin })
+    $paletteMenu = $menu.Items.Add('配色主题')
+    $script:paletteItems = foreach ($key in $palettes.Keys) {
+        $entry = $paletteMenu.DropDownItems.Add($palettes[$key].label)
+        $entry.Tag = $key
+        $entry.add_Click({
+            param($sender, $eventArgs)
+            $state.palette = $sender.Tag
+            Update-Appearance
+            Save-Preferences
+        })
+        $entry
+    }
     $rates = $menu.Items.Add('自动刷新')
     $script:rateItems = foreach ($minutes in 1,5,15,0) {
         $caption = if ($minutes) { "每 $minutes 分钟" } else { '仅手动' }
@@ -602,12 +653,7 @@ function Invoke-Tick {
         $events = Get-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue
         if ($events) {
             Remove-Event -SourceIdentifier $eventId -ErrorAction SilentlyContinue
-            Set-Colors
-            $oldIcon = $script:icon
-            $script:icon = New-RingIcon
-            $notifyIcon.Icon = $icon
-            $oldIcon.Dispose()
-            Update-Hud
+            Update-Appearance
         }
     }
 }
@@ -634,6 +680,7 @@ try {
         $window.Top = [Windows.SystemParameters]::WorkArea.Top + 24
         Restore-Preferences
     }
+    if ($Palette) { $state.palette = $Palette }
     if ($Compact -or $Expanded) { $state.small = [bool]$Compact }
     if ($Weekly -or $FiveHour) { $state.week = [bool]$Weekly }
     if ($SnapshotJson) {
@@ -658,6 +705,7 @@ try {
     Update-Hud
     $window.Show()
     Limit-Position
+    if ($Palette) { Save-Preferences }
     $timer = [Windows.Threading.DispatcherTimer]::new()
     $timer.Interval = [TimeSpan]::FromMilliseconds(250)
     $timer.add_Tick({ Invoke-Tick })
