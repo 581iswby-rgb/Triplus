@@ -78,11 +78,13 @@ cd triplus
 
 `bash macos/TriplusHUD/build_hud.sh` bundles the small and medium quota widgets in `dist/TriplusHUD.app` (linking `TriplusWidgetExtension` with `-e _NSExtensionMain`). The existing `--mode desktop` controls the separate AppKit panel. Install the whole app into `~/Applications` or `/Applications`, launch it once, and look for **Triplus** in Edit Widgets. The default ad-hoc build works locally on macOS without Xcode; set `TRIPLUS_CODESIGN_IDENTITY` to an Apple signing identity when signing for distribution or stricter macOS policies.
 
+In **Edit Widgets**, mix small and medium cards in five colors — 雾蓝 (slate, default), 松青 (sage), 石墨 (graphite), 暮紫 (plum), and 三色 (triband). The original **Triplus 额度** card keeps its slate colors. To change the HUD independently, right-click the panel or menu bar item and choose **配色主题**, or run `triplus hud --palette sage`. The HUD remembers your choice.
+
 Set `TRIPLUS_APP_GROUP` to a shared [macOS App Group](https://developer.apple.com/documentation/xcode/accessing-app-group-containers) authorized for both targets. The script sets the entitlements and does not provision profiles. Without a group, the HUD and CLI rely on access to the extension cache, which macOS can deny. The widget reads only cached five-hour quotas, requests updates every 15 minutes and marks data stale after 20 minutes. Keep the HUD running for automatic collection.
 
 ```bash
 hud=dist/TriplusHUD.app/Contents/MacOS/TriplusHUD
-"$hud" --dump-widget-preview dist/small.png --widget-family small
+"$hud" --dump-widget-preview dist/small.png --widget-family small --palette sage
 "$hud" --dump-widget-preview dist/medium.png --widget-family medium
 ```
 

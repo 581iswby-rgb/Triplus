@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from triplus import quota
+from triplus import cli, quota
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,6 +81,37 @@ class WidgetTests(unittest.TestCase):
         delta = int.from_bytes(Path(binary).read_bytes()[offset:offset + 4], "little", signed=True)
         main = re.search(r"^(\w+) T _main$", subprocess.check_output(["nm", binary], text=True), re.M)
         self.assertEqual(int(section[1], 16) + delta, int(main[1], 16))
+
+    def test_widget_themes(self):
+        source = (ROOT / "macos/TriplusWidget/TriplusWidget.swift").read_text(encoding="utf-8")
+        themes = ["slate", "sage", "graphite", "plum", "triband"]
+        cases = re.search(r"enum TriplusTheme[^{]+\{\s*case ([^\n]+)", source)
+        self.assertEqual(cases[1].split(", "), themes)
+        bundle = source.split("struct TriplusWidgetBundle: WidgetBundle")[1]
+        for theme in themes:
+            kind = "io.github.triplus.hud.widget.quota" + ("" if theme == "slate" else "." + theme)
+            self.assertIn(f'case .{theme}: "{kind}"', source)
+            name = "Triplus" + ("" if theme == "slate" else theme.title()) + "QuotaWidget"
+            self.assertRegex(source, rf"struct {name}: Widget [^}}]+quotaConfiguration\(\.{theme}\)")
+            self.assertIn(f"{name}()", bundle)
+
+    def test_hud_palette_forwarding(self):
+        with patch.object(sys, "platform", "darwin"), \
+                patch.dict(os.environ, TRIPLUS_HUD_APP=str(ROOT)), \
+                patch.object(subprocess, "run") as run, patch("builtins.print"):
+            for theme in ("slate", "sage", "graphite", "plum", "triband"):
+                for mode in ([], ["--mode", "floating"]):
+                    run.reset_mock()
+                    self.assertEqual(cli.main(["hud", *mode, "--palette", theme]), 0)
+                    expected = ["open", "-n", str(ROOT), "--args"]
+                    if mode:
+                        expected.append("--floating")
+                    run.assert_called_once_with([*expected, "--palette", theme], check=False)
+            run.reset_mock()
+            with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+                cli.main(["hud", "--palette", "unknown"])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
 
     def test_widget_bundle_contract(self):
         script = (ROOT / "macos/TriplusHUD/build_hud.sh").read_text(encoding="utf-8")

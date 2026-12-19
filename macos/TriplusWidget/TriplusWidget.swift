@@ -23,6 +23,87 @@ enum TriplusPalette {
     static let critical  = adaptiveColor(dark: (0.80, 0.42, 0.42), light: (0.72, 0.28, 0.28))
 }
 
+enum TriplusTheme: String, CaseIterable, Identifiable {
+    case slate, sage, graphite, plum, triband
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .slate: "雾蓝"
+        case .sage: "松青"
+        case .graphite: "石墨"
+        case .plum: "暮紫"
+        case .triband: "三色"
+        }
+    }
+
+    var widgetKind: String {
+        switch self {
+        case .slate: "io.github.triplus.hud.widget.quota"
+        case .sage: "io.github.triplus.hud.widget.quota.sage"
+        case .graphite: "io.github.triplus.hud.widget.quota.graphite"
+        case .plum: "io.github.triplus.hud.widget.quota.plum"
+        case .triband: "io.github.triplus.hud.widget.quota.triband"
+        }
+    }
+
+    var widgetDisplayName: String {
+        self == .slate ? "Triplus 额度" : "Triplus 额度 · \(title)"
+    }
+
+    var ringColors: [Color] {
+        switch self {
+        case .slate:
+            [TriplusPalette.neonBlue, TriplusPalette.opusBlue, TriplusPalette.codexBlue]
+        case .sage:
+            [
+                adaptiveColor(dark: (0.30, 0.57, 0.44), light: (0.17, 0.42, 0.30)),
+                adaptiveColor(dark: (0.46, 0.69, 0.56), light: (0.30, 0.55, 0.42)),
+                adaptiveColor(dark: (0.66, 0.82, 0.72), light: (0.48, 0.69, 0.56)),
+            ]
+        case .graphite:
+            [
+                adaptiveColor(dark: (0.52, 0.55, 0.60), light: (0.27, 0.30, 0.35)),
+                adaptiveColor(dark: (0.67, 0.70, 0.75), light: (0.44, 0.47, 0.52)),
+                adaptiveColor(dark: (0.82, 0.84, 0.88), light: (0.62, 0.65, 0.70)),
+            ]
+        case .plum:
+            [
+                adaptiveColor(dark: (0.51, 0.40, 0.68), light: (0.37, 0.25, 0.54)),
+                adaptiveColor(dark: (0.64, 0.54, 0.78), light: (0.50, 0.39, 0.66)),
+                adaptiveColor(dark: (0.78, 0.70, 0.88), light: (0.65, 0.55, 0.79)),
+            ]
+        case .triband:
+            [
+                adaptiveColor(dark: (0.34, 0.52, 0.75), light: (0.19, 0.35, 0.56)),
+                adaptiveColor(dark: (0.62, 0.49, 0.76), light: (0.47, 0.33, 0.62)),
+                adaptiveColor(dark: (0.42, 0.68, 0.56), light: (0.24, 0.51, 0.39)),
+            ]
+        }
+    }
+
+    var pinAccent: Color {
+        switch self {
+        case .slate: TriplusPalette.pinAccent
+        case .sage: adaptiveColor(dark: (0.46, 0.69, 0.56), light: (0.22, 0.48, 0.35))
+        case .graphite: adaptiveColor(dark: (0.70, 0.73, 0.78), light: (0.34, 0.37, 0.42))
+        case .plum: adaptiveColor(dark: (0.64, 0.54, 0.78), light: (0.43, 0.31, 0.60))
+        case .triband: TriplusPalette.pinAccent
+        }
+    }
+
+    var chipAccent: Color {
+        switch self {
+        case .slate: TriplusPalette.chipBlue
+        case .sage: adaptiveColor(dark: (0.60, 0.78, 0.67), light: (0.26, 0.52, 0.39))
+        case .graphite: adaptiveColor(dark: (0.76, 0.79, 0.84), light: (0.40, 0.43, 0.48))
+        case .plum: adaptiveColor(dark: (0.73, 0.64, 0.85), light: (0.47, 0.36, 0.64))
+        case .triband: adaptiveColor(dark: (0.58, 0.70, 0.84), light: (0.29, 0.45, 0.64))
+        }
+    }
+}
+
 // Decode only display fields. Never forward CLI errors, telemetry or account metadata.
 struct WidgetSnapshot: Codable {
     struct Window: Codable {
@@ -108,7 +189,7 @@ struct QuotaWidgetView: View {
     var previewFamily: WidgetFamily?
     private var family: WidgetFamily { previewFamily ?? widgetFamily }
     private let names = ["Neon", "Opus", "Codex"]
-    private let colors = [TriplusPalette.neonBlue, TriplusPalette.opusBlue, TriplusPalette.codexBlue]
+    var theme: TriplusTheme = .slate
 
     private func statusColor(_ window: WidgetSnapshot.Window?, index: Int) -> Color {
         guard let window else { return TriplusPalette.critical }
@@ -116,7 +197,7 @@ struct QuotaWidgetView: View {
             if pct <= 10 { return TriplusPalette.critical }
             if pct <= 20 { return TriplusPalette.warning }
         }
-        return colors[index]
+        return theme.ringColors[index]
     }
 
     var body: some View {
@@ -246,22 +327,44 @@ struct QuotaProvider: TimelineProvider {
     }
 }
 
-struct TriplusQuotaWidget: Widget {
-    let kind = "io.github.triplus.hud.widget.quota"
-
-    var body: some WidgetConfiguration {
-        StaticConfiguration(kind: kind, provider: QuotaProvider()) { entry in
-            QuotaWidgetView(entry: entry)
-                .containerBackground(.fill.tertiary, for: .widget)
-        }
-        .configurationDisplayName("Triplus 额度")
-        .description("查看 Neon、Opus 和 Codex 的 5 小时剩余额度。")
-        .supportedFamilies([.systemSmall, .systemMedium])
+private func quotaConfiguration(_ theme: TriplusTheme) -> some WidgetConfiguration {
+    StaticConfiguration(kind: theme.widgetKind, provider: QuotaProvider()) { entry in
+        QuotaWidgetView(entry: entry, theme: theme)
+            .containerBackground(.fill.tertiary, for: .widget)
     }
+    .configurationDisplayName(Text(theme.widgetDisplayName))
+    .description("查看 Neon、Opus 和 Codex 的 5 小时剩余额度。")
+    .supportedFamilies([.systemSmall, .systemMedium])
+}
+
+struct TriplusQuotaWidget: Widget {
+    var body: some WidgetConfiguration { quotaConfiguration(.slate) }
+}
+
+struct TriplusSageQuotaWidget: Widget {
+    var body: some WidgetConfiguration { quotaConfiguration(.sage) }
+}
+
+struct TriplusGraphiteQuotaWidget: Widget {
+    var body: some WidgetConfiguration { quotaConfiguration(.graphite) }
+}
+
+struct TriplusPlumQuotaWidget: Widget {
+    var body: some WidgetConfiguration { quotaConfiguration(.plum) }
+}
+
+struct TriplusTribandQuotaWidget: Widget {
+    var body: some WidgetConfiguration { quotaConfiguration(.triband) }
 }
 
 @main
 struct TriplusWidgetBundle: WidgetBundle {
-    var body: some Widget { TriplusQuotaWidget() }
+    var body: some Widget {
+        TriplusQuotaWidget()
+        TriplusSageQuotaWidget()
+        TriplusGraphiteQuotaWidget()
+        TriplusPlumQuotaWidget()
+        TriplusTribandQuotaWidget()
+    }
 }
 #endif

@@ -276,6 +276,7 @@ final class TriplusStore: ObservableObject {
     @Published var snapshot: QuotaSnapshot?
     @Published var isLoading: Bool = false
     @Published var lastError: String?
+    @Published var colorTheme: TriplusTheme = .slate
     @Published var layerMode: HUDLayerMode = .desktop
     @Published var isPositionLocked: Bool = false
     @Published var isLoginItemEnabled: Bool = false
@@ -297,6 +298,10 @@ final class TriplusStore: ObservableObject {
     private let subprocessTimeoutSeconds: TimeInterval = 25.0
 
     init() {
+        if let raw = UserDefaults.standard.string(forKey: "TriplusColorTheme"),
+           let theme = TriplusTheme(rawValue: raw) {
+            colorTheme = theme
+        }
         let savedInterval = UserDefaults.standard.integer(forKey: "TriplusRefreshMinutes")
         if savedInterval > 0 || UserDefaults.standard.object(forKey: "TriplusRefreshMinutes") != nil {
             self.refreshIntervalMinutes = savedInterval
@@ -331,6 +336,11 @@ final class TriplusStore: ObservableObject {
         refreshIntervalMinutes = minutes
         UserDefaults.standard.set(minutes, forKey: "TriplusRefreshMinutes")
         startAutoRefresh()
+    }
+
+    func setColorTheme(_ theme: TriplusTheme) {
+        colorTheme = theme
+        UserDefaults.standard.set(theme.rawValue, forKey: "TriplusColorTheme")
     }
 
     func setWindowMode(_ mode: QuotaWindowMode) {
@@ -770,6 +780,7 @@ struct TriplusHUDView: View {
     @ObservedObject var store: TriplusStore
 
     private func buildItems(_ snap: QuotaSnapshot) -> [RingItem] {
+        let colors = store.colorTheme.ringColors
         let is5h = store.windowMode == .fiveHour
         let g = snap.antigravity.gemini
         let c = snap.antigravity.claude
@@ -787,7 +798,7 @@ struct TriplusHUDView: View {
                 id: "neon",
                 name: "Neon",
                 shortTag: "监管",
-                baseColor: TriplusPalette.neonBlue,
+                baseColor: colors[0],
                 activePct: gAct?.remainingPct,
                 secondaryPct: gSec?.remainingPct,
                 countdown: gAct?.countdown,
@@ -798,7 +809,7 @@ struct TriplusHUDView: View {
                 id: "opus",
                 name: "Opus",
                 shortTag: "审核",
-                baseColor: TriplusPalette.opusBlue,
+                baseColor: colors[1],
                 activePct: cAct?.remainingPct,
                 secondaryPct: cSec?.remainingPct,
                 countdown: cAct?.countdown,
@@ -809,7 +820,7 @@ struct TriplusHUDView: View {
                 id: "codex",
                 name: "Codex",
                 shortTag: "执行",
-                baseColor: TriplusPalette.codexBlue,
+                baseColor: colors[2],
                 activePct: xAct?.remainingPct,
                 secondaryPct: xSec?.remainingPct,
                 countdown: xAct?.countdown,
@@ -829,7 +840,7 @@ struct TriplusHUDView: View {
                 } else {
                     Circle()
                         .fill(effectiveRingColor(
-                            base: TriplusPalette.opusBlue,
+                            base: store.colorTheme.ringColors[1],
                             pct: store.snapshot?.routing.agents.codex.minRemainingPct,
                             warn: store.snapshot?.routing.warnThresholdPct ?? 20,
                             crit: store.snapshot?.routing.criticalThresholdPct ?? 10,
@@ -950,10 +961,10 @@ struct TriplusHUDView: View {
                         if credits > 0 {
                             Text("券×\(credits)")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundColor(TriplusPalette.chipBlue)
+                                .foregroundColor(store.colorTheme.chipAccent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(TriplusPalette.chipBlue.opacity(0.15))
+                                .background(store.colorTheme.chipAccent.opacity(0.15))
                                 .clipShape(Capsule())
                         }
 
@@ -1003,6 +1014,13 @@ struct TriplusHUDView: View {
 
     @ViewBuilder
     private func menuControls() -> some View {
+        Menu("配色主题") {
+            ForEach(TriplusTheme.allCases) { theme in
+                Button(store.colorTheme == theme ? "✓ \(theme.title)" : theme.title) {
+                    store.setColorTheme(theme)
+                }
+            }
+        }
         Section("窗口层级") {
             ForEach(HUDLayerMode.allCases, id: \.self) { mode in
                 Button(store.layerMode == mode ? "✓ \(mode.title)" : mode.title) {
@@ -1057,9 +1075,9 @@ struct TriplusHUDView: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 10.5, weight: symbol == "xmark" ? .semibold : .regular))
-                .foregroundColor(active ? TriplusPalette.pinAccent : .secondary)
+                .foregroundColor(active ? store.colorTheme.pinAccent : .secondary)
                 .frame(width: 22, height: 20)
-                .background(active ? TriplusPalette.pinAccent.opacity(0.18) : Color.primary.opacity(0.06))
+                .background(active ? store.colorTheme.pinAccent.opacity(0.18) : Color.primary.opacity(0.06))
                 .clipShape(RoundedRectangle(cornerRadius: 5))
         }
         .buttonStyle(.plain)
@@ -1091,6 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingHUDPanel!
     private var statusItem: NSStatusItem!
     private var hostingView: NSHostingView<TriplusHUDView>!
+    var requestedTheme: TriplusTheme?
     private var previewOutPath: String?
     private var snapshotFilePath: String?
 
@@ -1132,15 +1151,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if previewOutPath == nil, let bundleID = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             if running.count > 1 {
-                DistributedNotificationCenter.default().post(
-                    name: Notification.Name("io.github.triplus.hud.show"),
-                    object: requestedLayer?.rawValue
+                DistributedNotificationCenter.default().postNotificationName(
+                    Notification.Name("io.github.triplus.hud.show"),
+                    object: requestedLayer?.rawValue,
+                    userInfo: requestedTheme.map { ["palette": $0.rawValue] },
+                    deliverImmediately: true
                 )
                 NSApp.terminate(nil)
                 return
             }
         }
 
+        if let requestedTheme {
+            if previewOutPath == nil {
+                store.setColorTheme(requestedTheme)
+            } else {
+                store.colorTheme = requestedTheme
+            }
+        }
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(handleShowNotification(_:)),
@@ -1328,6 +1356,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func handleShowNotification(_ note: Notification) {
+        if let raw = note.userInfo?["palette"] as? String, let theme = TriplusTheme(rawValue: raw) {
+            store.setColorTheme(theme)
+        }
         if let raw = note.object as? String, let requested = HUDLayerMode(rawValue: raw) {
             store.setLayerMode(requested)
         }
@@ -1342,12 +1373,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc private func selectTheme(_ sender: NSMenuItem) {
+        if let theme = sender.representedObject as? TriplusTheme {
+            store.setColorTheme(theme)
+        }
+    }
+
     @objc private func statusItemClicked(_ sender: AnyObject?) {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             let menu = NSMenu()
             menu.addItem(withTitle: panel.isVisible ? "隐藏看板" : "显示看板", action: #selector(togglePanelVisibility), keyEquivalent: "")
             menu.addItem(withTitle: "立即刷新额度", action: #selector(triggerRefresh), keyEquivalent: "r")
             menu.addItem(NSMenuItem.separator())
+
+            let themes = NSMenu(title: "配色主题")
+            for theme in TriplusTheme.allCases {
+                let item = themes.addItem(withTitle: theme.title, action: #selector(selectTheme(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = theme
+                item.state = store.colorTheme == theme ? .on : .off
+            }
+            menu.addItem(withTitle: themes.title, action: nil, keyEquivalent: "").submenu = themes
 
             let desktopItem = menu.addItem(withTitle: HUDLayerMode.desktop.title, action: #selector(selectDesktopMode), keyEquivalent: "")
             desktopItem.state = store.layerMode == .desktop ? .on : .off
@@ -1447,6 +1493,11 @@ struct TriplusHUD {
             guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
             return args[i + 1]
         }
+        let theme = value("--palette").flatMap(TriplusTheme.init(rawValue:))
+        if args.contains("--palette"), theme == nil {
+            fputs("Invalid --palette. Expected slate, sage, graphite, plum or triband.\n", stderr)
+            if args.contains("--dump-preview") || args.contains("--dump-widget-preview") { exit(2) }
+        }
         if args.contains("--dump-widget-preview") {
             guard let path = value("--dump-widget-preview"), let size = value("--widget-family"),
                   ["small", "medium"].contains(size) else { exit(2) }
@@ -1462,7 +1513,8 @@ struct TriplusHUD {
                 let small = size == "small"
                 let dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
                 let view = QuotaWidgetView(entry: QuotaEntry(date: now, snapshot: snapshot),
-                                           previewFamily: small ? .systemSmall : .systemMedium)
+                                           previewFamily: small ? .systemSmall : .systemMedium,
+                                           theme: theme ?? .slate)
                     .padding(16)
                     .frame(width: small ? 170 : 364, height: 170)
                     .background(.background, in: RoundedRectangle(cornerRadius: 24))
@@ -1482,6 +1534,7 @@ struct TriplusHUD {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
+        delegate.requestedTheme = theme
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }
