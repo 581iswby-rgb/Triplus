@@ -17,6 +17,7 @@ Triplus orchestrates local AI CLIs that can read and modify project workspaces. 
    - Session identifiers (`--conversation`, `--resume`) are validated against `^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$` and separated with `--` where supported to prevent option/flag injection.
 4. **Read-Only Reviewer Gate**:
    - `triplus opus` runs `agy` in `--mode plan` with strict JSON Schema output and temporary schema files created at mode `0600`.
+   - `triplus gemini` fallback to standalone Gemini CLI (`--backend gemini-cli` or `auto` on `agy` quota exhaustion) sends prompts strictly over `stdin` (never argv), maps `--mode plan` to `--approval-mode plan` and `--mode auto` to `--approval-mode auto_edit` (blocking `yolo` without explicit `--allow-yolo`), resolves Windows npm `.cmd` shims to `[node.exe, entry.js]`, rejects cross-backend session resumption, and terminates timed-out process trees.
 5. **Quota Privacy & XSS Defense**:
    - Triplus never reads `~/.codex/auth.json` or any OAuth/API credentials directly; it invokes only documented CLI interfaces (`agy usage --json`, `codex app-server --stdio`).
    - Account identifiers, emails, tokens, and secrets keys are recursively stripped before JSON, HTML, or telemetry output.

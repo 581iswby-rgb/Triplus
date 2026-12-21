@@ -57,6 +57,7 @@ All visible models across **Gemini**, **Claude**, and **Codex** are evaluated to
 - Python `>= 3.10`
 - [Antigravity](https://antigravity.google) (`agy` CLI logged in)
 - Local Codex CLI (`codex` logged in via ChatGPT / Codex Plus)
+- *(Optional, Neon overflow fallback & supervisor takeover)* [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini` logged in, `@google/gemini-cli`)
 - *(Optional, macOS HUD only)* Xcode Command Line Tools (`xcode-select --install`)
 
 ### Install
@@ -73,6 +74,7 @@ cd triplus
 ```
 
 > Or install directly as an Antigravity Plugin by pointing `~/.gemini/config/plugins.json` (or `skills.json`) to this repository.
+> To also let standalone **Gemini CLI** take over as the Triplus supervisor when Antigravity Gemini quota is depleted, run `triplus install --with-gemini-cli` (registers `~/.gemini/skills/triplus`, or use `gemini skills link ./skills/triplus`).
 
 ### macOS WidgetKit (macOS 14+)
 
@@ -150,8 +152,10 @@ triplus hud --mode desktop
 # 4. Run a read-only Claude kickoff review gate (Opus 5.5 default; --model sonnet for lighter / low-quota review)
 triplus claude --stage kickoff --model opus --effort medium --workdir ./my-project --prompt "Review architecture..."
 
-# 5. Delegate writing/prose polish to Gemini 4 Carbon (auto-selected when --task-type writing)
+# 5. Delegate writing/prose polish to Gemini 4 Carbon, or replace Neon with local Gemini CLI when agy quota <= 10%
 triplus gemini --task-type writing --effort medium --workdir ./my-project --prompt "Polish technical report..."
+triplus gemini --check-quota --task-type code --effort medium --workdir ./my-project --prompt "Audit module..."
+triplus gemini --backend gemini-cli --mode plan --workdir ./my-project --prompt "Direct Gemini CLI run..."
 
 # 6. Dispatch a supervised Codex Plus task in workspace-write sandbox
 triplus codex --model gpt-6.3-astra --effort high --workdir ./my-project --prompt "Implement module..."
@@ -171,7 +175,7 @@ triplus config init
 triplus config show
 ```
 
-You can customize binary paths (`TRIPLUS_AGY_BIN` / `TRIPLUS_CODEX_BIN`), reviewer effort-to-model mappings, executor model allowlist, quota warning/critical thresholds, extra forbidden directories, and telemetry settings (`enabled`, `max_entries`, `path`).
+You can customize binary paths (`TRIPLUS_AGY_BIN` / `TRIPLUS_CODEX_BIN` / `TRIPLUS_GEMINI_BIN`), Gemini CLI fallback settings (`gemini.cli_fallback`), reviewer effort-to-model mappings, executor model allowlist, quota warning/critical thresholds, extra forbidden directories, and telemetry settings (`enabled`, `max_entries`, `path`).
 
 ---
 

@@ -9,6 +9,7 @@ import ntpath
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -209,6 +210,45 @@ def windows_subprocess_kwargs() -> dict[str, Any]:
     if os.name == "nt":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     return {}
+
+
+def terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Best-effort termination of a subprocess and its children across POSIX and Windows."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True, encoding="utf-8", errors="replace",
+                timeout=5, check=False, **windows_subprocess_kwargs(),
+            )
+        elif os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1)
+        except Exception:
+            pass
 
 
 def validate_workdir_path(

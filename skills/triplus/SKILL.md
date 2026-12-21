@@ -23,7 +23,8 @@ description: >-
 - **监管与编排层（Antigravity · Gemini 全系列）**：
   - **默认主力偏好**：**Gemini 4 Neon**（`low` / `medium` / `high` / `xhigh`），负责任务拆解、动态路由评估、工程监工与独立验收。
   - **文字/文档/报告/润色偏好**：**Gemini 4 Carbon**（`low` / `medium` / `high`），负责长文起草、技术报告、说明文档与中文质感精修（可通过 `triplus gemini --task-type writing` 调用）。
-  - **轻量/节能/多步编排备选**：**Gemini Helium**、**Gemini 4 Hydrogen**（简单任务或 Gemini 桶偏低时节能降级）及 **Orchestrator (Neon / Carbon)**。
+  - **轻量/节能/多步编排备选**：**Gemini Helium**、**Gemini 4 Hydrogen**（简单任务或 Gemini 桶在 10%–20% 预警区间时节能降级）及 **Orchestrator (Neon / Carbon)**。
+  - **独立 Gemini CLI 溢出替代后端（`@google/gemini-cli`）**：当 Antigravity Gemini 桶剩余 `<= 10%`（`critical_threshold_pct`）或 `agy` 不可用/报限额错时，自动由本机 `gemini` CLI 替代 **Neon** 运行（默认省略 `-m` 交给 Gemini CLI Auto 路由）；文字任务在 `agy` 仍有余量（`> 0%`）时继续保留 **4 Carbon**，仅在彻底耗尽（`0%`）或 `agy` 失败时兜底切换 `gemini` CLI。
 - **审核与把关层（Antigravity · Claude 全系列）**：
   - **高难/架构/高风险首尾门禁**：首选 **Claude Opus 5.5**（`low` / `medium` / `high`）。
   - **中轻度评审与低额度降级**：纳入 **Claude Sonnet 5.5**（`low` / `medium` / `high`）；严格只读（`--mode plan`），不直接修改项目文件。
@@ -133,7 +134,7 @@ triplus claude \
   - `block`：**立即停止派发执行层**，向用户汇报风险并请示确认。
 - 若 `fallback_recommended: true`，按 [routing-and-gates.md](./references/routing-and-gates.md) 启用原生 `swarm` 备用审核通道。
 
-### 步骤 3A：文字/文档/润色委派（优先 Gemini 4 Carbon）
+### 步骤 3A：文字/文档/润色委派（优先 Gemini 4 Carbon）与 Neon 溢出替代
 
 涉及长篇报告、技术方案正文、文档润色或中文质感精修时，优先委派 `gemini-4-carbon`（思考强度按篇幅与复杂度评估选 `low` / `medium` / `high`；文字任务豁免 Ponytail 代码压缩风）：
 
@@ -143,7 +144,14 @@ triplus gemini \
   --effort medium \
   --workdir "<目标项目目录>" \
   --prompt "<写作目标、受众、语气约束与结构要求>"
+
+# 当 agy Gemini 桶 <= 10% 或报错时，自动/主动以本机 Gemini CLI 替代 Neon：
+triplus gemini --check-quota --task-type code --effort medium --workdir "<目标项目目录>" --prompt "<任务要求>"
+triplus gemini --backend gemini-cli --mode plan --workdir "<目标项目目录>" --prompt "<任务要求>"
 ```
+
+- `triplus gemini` 默认 `--backend auto`：先走 `agy`，若遇配额/429 错误或 `agy` 缺失，则自动回退本机 `gemini` CLI（`--mode plan` 映射 `--approval-mode plan`，`--mode auto` 安全降级为 `auto_edit`，需显式 `--allow-yolo` 才放行 `yolo`）。
+- 跨后端会话不互通：`agy` 的 `--conversation` 不会透传给 `gemini --resume`，切换后端须新开会话。
 
 ### 步骤 3B：工程/代码/视觉任务派发 Codex 执行
 
@@ -192,3 +200,18 @@ triplus claude \
 
 ### 步骤 6：透明汇报
 最终向用户说明：任务类型与分级（T1/T2/T3）、实际参与的三族模型与思考强度、Claude 审阅结论、实际改动清单与独立验证结果；结尾用 1–2 行明确交代**跳过/未做项**以及**未验证边界与需知风险**。
+
+---
+
+## 四、Antigravity 额度耗尽时的 Gemini CLI 主控接管
+
+当 Antigravity Gemini 桶额度不足，不仅子任务可通过 `triplus gemini --backend gemini-cli` 溢出运行，还可以直接在终端由独立 **Gemini CLI** 接管 **Neon 顶层主控/监工** 角色，继续沿用 Triplus 流程调度 `triplus claude`（Claude 审核门禁）与 `triplus codex`（Codex 执行层）：
+
+1. **注册 Gemini CLI Agent Skill**（二选一）：
+   ```bash
+   triplus install --with-gemini-cli
+   # 或使用 Gemini CLI 原生命令链接本仓库技能目录：
+   gemini skills link "<TRIPLUS_REPO>/skills/triplus"
+   ```
+2. **确认环境就绪**：运行 `triplus doctor`，确认 `gemini_cli` 与 `gemini_cli_skill` 均为 `PASS`。
+3. **启动接管**：在目标项目目录执行 `gemini`，使用 `/skills list` 确认 `triplus` 已加载后，直接按本 Skill 流程调用 `triplus route`、`triplus claude` 与 `triplus codex` 完成审核、执行与独立验收。

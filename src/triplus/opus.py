@@ -16,7 +16,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_CONFIG, find_agy_binary, load_config, resolve_telemetry_path
+from .config import DEFAULT_CONFIG, find_agy_binary, find_gemini_binary, load_config, resolve_telemetry_path
+from .gemini_cli import (
+    ALLOWED_GEMINI_BACKENDS,
+    classify_agy_fallback_reason,
+    invoke_gemini_cli,
+    resolve_gemini_cli_model,
+)
 from .routing import normalize_task_type
 from .security import (
     append_jsonl_locked,
@@ -328,7 +334,8 @@ def invoke_agy(
     parsed_outer: dict[str, Any] | None = None
     if proc.stdout.strip():
         try:
-            parsed_outer = json.loads(proc.stdout)
+            decoded = json.loads(proc.stdout)
+            parsed_outer = decoded if isinstance(decoded, dict) else None
         except json.JSONDecodeError:
             parsed_outer = None
 
@@ -451,6 +458,10 @@ def run_gemini_task(
     effort: str | None = None,
     task_type: str | None = None,
     mode: str = "plan",
+    backend: str = "auto",
+    check_quota: bool | None = None,
+    allow_yolo: bool = False,
+    cli_model: str | None = None,
     context_text: str | None = None,
     workdir: str | Path | None = None,
     conversation_id: str | None = None,
@@ -458,21 +469,218 @@ def run_gemini_task(
     cfg: dict[str, Any] | None = None,
     telemetry_override: str | None = None,
     agy_bin: str | None = None,
+    gemini_bin: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if mode not in ALLOWED_GEMINI_MODES:
         return 2, {"ok": False, "error": f"无效的 mode '{mode}'，允许值: {ALLOWED_GEMINI_MODES}"}
+    if backend not in ALLOWED_GEMINI_BACKENDS:
+        return 2, {"ok": False, "error": f"无效的 backend '{backend}'，允许值: {ALLOWED_GEMINI_BACKENDS}"}
 
     loaded = cfg if cfg is not None else load_config()
     gcfg = loaded.get("gemini") or DEFAULT_CONFIG["gemini"]
+    fcfg = gcfg.get("cli_fallback") or DEFAULT_CONFIG["gemini"]["cli_fallback"]
+    qcfg = loaded.get("quota") or DEFAULT_CONFIG["quota"]
+
     try:
         norm_task = normalize_task_type(task_type)
-        family, chosen_effort, model_id = resolve_gemini_model(model=model, effort=effort, task_type=norm_task, cfg=loaded)
     except ValueError as exc:
         return 2, {"ok": False, "error": str(exc)}
 
+    eff_cli_model = cli_model
+    replaced_agy_model: str | None = None
+    if backend == "gemini-cli":
+        try:
+            family, chosen_effort, model_id = resolve_gemini_model(
+                model=model, effort=effort, task_type=norm_task, cfg=loaded
+            )
+            replaced_agy_model = model_id
+        except ValueError as exc:
+            if model and eff_cli_model is None:
+                eff_cli_model = model
+                family = "gemini-cli"
+                chosen_effort = effort or str(gcfg.get("default_effort", "medium"))
+                model_id = model
+            else:
+                return 2, {"ok": False, "error": str(exc)}
+    else:
+        try:
+            family, chosen_effort, model_id = resolve_gemini_model(
+                model=model, effort=effort, task_type=norm_task, cfg=loaded
+            )
+            replaced_agy_model = model_id
+        except ValueError as exc:
+            return 2, {"ok": False, "error": str(exc)}
+
     eff_timeout = int(timeout if timeout is not None else gcfg.get("timeout_seconds", 180))
+    cli_timeout = int(timeout if timeout is not None else fcfg.get("timeout_seconds", eff_timeout))
     max_chars = int(gcfg.get("max_prompt_chars", 64000))
-    full_prompt, was_truncated = build_gemini_prompt(prompt, context_text, task_type=norm_task, mode=mode, max_chars=max_chars)
+    full_prompt, was_truncated = build_gemini_prompt(
+        prompt, context_text, task_type=norm_task, mode=mode, max_chars=max_chars
+    )
+
+    def _record_telemetry(payload: dict[str, Any]) -> None:
+        t_path = resolve_telemetry_path(loaded, telemetry_override)
+        if t_path is not None:
+            append_jsonl_locked(
+                t_path,
+                payload,
+                max_entries=int((loaded.get("telemetry") or {}).get("max_entries", 500)),
+            )
+
+    def _run_via_gemini_cli(
+        *,
+        fallback_from: str | None = None,
+        fallback_reason: str | None = None,
+        extra_warnings: list[str] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            resolved_cli_m = resolve_gemini_cli_model(
+                explicit_cli_model=eff_cli_model, effort=chosen_effort, cfg=loaded
+            )
+        except ValueError as exc:
+            return 2, {"ok": False, "backend": "gemini-cli", "error": str(exc)}
+
+        irc, raw = invoke_gemini_cli(
+            full_prompt=full_prompt,
+            was_truncated=was_truncated,
+            max_chars=max_chars,
+            mode=mode,
+            allow_yolo=allow_yolo,
+            cli_model=resolved_cli_m,
+            timeout_seconds=cli_timeout,
+            workdir=workdir,
+            session_id=conversation_id if fallback_from is None else None,
+            loaded_cfg=loaded,
+            gemini_bin=gemini_bin,
+        )
+        if irc != 0:
+            raw.setdefault("backend", "gemini-cli")
+            raw.setdefault("family", "gemini-cli")
+            raw.setdefault("effort", chosen_effort)
+            raw.setdefault("task_type", norm_task)
+            if fallback_from:
+                raw["fallback_from"] = fallback_from
+                raw["fallback_reason"] = fallback_reason
+                raw["replaced_agy_model"] = replaced_agy_model
+            return irc, raw
+
+        parsed = raw["parsed"]
+        ok = (
+            raw["exit_code"] == 0
+            and parsed["status"] in (None, "success")
+            and not parsed["errors"]
+            and bool((parsed["response"] or "").strip())
+        )
+        actual_model = parsed["model"] or resolved_cli_m or "gemini-cli (auto)"
+        models = (parsed["usage"] or {}).get("models")
+        if actual_model in ("auto", "gemini-cli (auto)") and isinstance(models, dict) and len(models) == 1:
+            actual_model = next(iter(models))
+        warnings = [*(extra_warnings or []), *raw["warnings"]]
+        result: dict[str, Any] = {
+            "ok": ok,
+            "exit_code": raw["exit_code"],
+            "backend": "gemini-cli",
+            "family": "gemini-cli",
+            "model": actual_model,
+            "effort": chosen_effort,
+            "task_type": norm_task,
+            "mode": mode,
+            "approval_mode": raw["approval_mode"],
+            "conversation_id": parsed["session_id"],
+            "session_id": parsed["session_id"],
+            "duration_seconds": raw["duration_seconds"],
+            "usage": parsed["usage"],
+            "response": parsed["response"],
+            "warnings": warnings,
+            "stderr_tail": raw["stderr_tail"],
+        }
+        if fallback_from:
+            result["fallback_from"] = fallback_from
+            result["fallback_reason"] = fallback_reason
+            result["replaced_agy_model"] = replaced_agy_model
+        if not ok:
+            result["error"] = (
+                (parsed["errors"][-1] if parsed["errors"] else None)
+                or (raw["stderr_tail"][-1] if raw["stderr_tail"] else None)
+                or f"gemini CLI 返回状态异常（rc={raw['exit_code']}）"
+            )
+
+        _record_telemetry(
+            {
+                "ts": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+                "role": "gemini-cli-worker",
+                "backend": "gemini-cli",
+                "fallback_from": fallback_from,
+                "model": actual_model,
+                "effort": chosen_effort,
+                "task_type": norm_task,
+                "ok": ok,
+                "duration_seconds": result["duration_seconds"],
+                "conversation_id": result["conversation_id"],
+            }
+        )
+        return (0 if ok else 1), result
+
+    if backend == "gemini-cli":
+        return _run_via_gemini_cli()
+
+    replaces = set(fcfg.get("replaces_families", ["gemini-4-neon"]))
+    writing_on_exhausted = bool(fcfg.get("writing_fallback_on_exhausted", True))
+    fb_enabled = bool(fcfg.get("enabled", True))
+    resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
+    resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
+
+    use_check_quota = bool(fcfg.get("auto_check_quota", False)) if check_quota is None else bool(check_quota)
+    if backend == "auto" and use_check_quota and fb_enabled and resolved_gemini:
+        from .quota import _min_pct, fetch_antigravity_quota
+
+        ag_snap = fetch_antigravity_quota(
+            dt.datetime.now(dt.timezone.utc),
+            agy_bin=resolved_agy,
+            timeout=int(qcfg.get("timeout_seconds", 20)),
+        )
+        ag_ok = bool(ag_snap.get("ok"))
+        gem_pct = (
+            _min_pct((ag_snap.get("gemini") or {}).get("five_hour"), (ag_snap.get("gemini") or {}).get("weekly"))
+            if ag_ok
+            else None
+        )
+        crit_pct = float(qcfg.get("critical_threshold_pct", 10.0))
+
+        pre_reason: str | None = None
+        if family in replaces:
+            if not ag_ok:
+                pre_reason = "agy_unavailable"
+            elif gem_pct is not None and gem_pct <= crit_pct:
+                pre_reason = f"quota_below_threshold ({gem_pct:.1f}% <= {crit_pct:.0f}%)"
+        elif norm_task == "writing" and writing_on_exhausted:
+            if not ag_ok:
+                pre_reason = "agy_unavailable"
+            elif gem_pct is not None and gem_pct <= 0:
+                pre_reason = "quota_exhausted (0.0%)"
+
+        if pre_reason:
+            if conversation_id:
+                return 2, {
+                    "ok": False,
+                    "backend": "agy",
+                    "family": family,
+                    "model": model_id,
+                    "effort": chosen_effort,
+                    "task_type": norm_task,
+                    "error": (
+                        f"Antigravity 触发 Gemini CLI 替代条件（{pre_reason}），但传入了 --conversation。"
+                        "agy 与 gemini CLI 会话 ID 不互通，已阻止跨后端续聊；请去掉 --conversation 并使用 --backend gemini-cli 新开会话。"
+                    ),
+                }
+            if resolved_gemini:
+                return _run_via_gemini_cli(
+                    fallback_from="agy",
+                    fallback_reason=pre_reason,
+                    extra_warnings=[
+                        f"前置额度检查触发替代（{pre_reason}），已自动由本机 Gemini CLI 替代 {model_id} 运行。"
+                    ],
+                )
 
     irc, raw = invoke_agy(
         model_id=model_id,
@@ -484,19 +692,62 @@ def run_gemini_task(
         workdir=workdir,
         conversation_id=conversation_id,
         loaded_cfg=loaded,
-        agy_bin=agy_bin,
+        agy_bin=resolved_agy if resolved_agy is not None else "",
     )
+
+    eligible_runtime_fb = (family in replaces) or (norm_task == "writing" and writing_on_exhausted)
+
     if irc != 0:
+        raw.setdefault("backend", "agy")
         raw.setdefault("family", family)
         raw.setdefault("effort", chosen_effort)
         raw.setdefault("task_type", norm_task)
+        if backend == "auto" and fb_enabled and eligible_runtime_fb and not resolved_agy:
+            if conversation_id:
+                raw.setdefault("warnings", []).append(
+                    "未找到 agy，但传入了 --conversation，跨后端会话不互通，已阻止自动切换 Gemini CLI。"
+                )
+            elif resolved_gemini:
+                return _run_via_gemini_cli(
+                    fallback_from="agy",
+                    fallback_reason="agy_unavailable",
+                    extra_warnings=[f"未找到 agy，已自动由本机 Gemini CLI 替代 {model_id} 运行。"],
+                )
         return irc, raw
 
     parsed_outer = raw["parsed_outer"]
     ok = raw["exit_code"] == 0 and isinstance(parsed_outer, dict) and parsed_outer.get("status") == "SUCCESS"
+    agy_error = (
+        None
+        if ok
+        else (
+            (parsed_outer or {}).get("error")
+            or (raw["stderr_tail"][-1] if raw["stderr_tail"] else None)
+            or f"agy 返回状态异常（rc={raw['exit_code']}）"
+        )
+    )
+
+    if not ok and backend == "auto" and fb_enabled and eligible_runtime_fb:
+        fb_reason = classify_agy_fallback_reason(error_text=agy_error, stderr_tail=raw["stderr_tail"])
+        if fb_reason:
+            if conversation_id:
+                raw["warnings"] = [
+                    *raw["warnings"],
+                    "检测到 agy 限额/不可用，但因传入了 agy --conversation，跨后端会话不互通，已阻止自动切换 Gemini CLI；请去掉 --conversation 并显式使用 --backend gemini-cli 新开会话。",
+                ]
+            elif resolved_gemini:
+                return _run_via_gemini_cli(
+                    fallback_from="agy",
+                    fallback_reason=fb_reason,
+                    extra_warnings=[
+                        f"agy 调用触发配额/限流失败（{agy_error}），已自动由本机 Gemini CLI 替代 {model_id} 运行。"
+                    ],
+                )
+
     result: dict[str, Any] = {
         "ok": ok,
         "exit_code": raw["exit_code"],
+        "backend": "agy",
         "family": family,
         "model": model_id,
         "effort": chosen_effort,
@@ -510,24 +761,21 @@ def run_gemini_task(
         "stderr_tail": raw["stderr_tail"],
     }
     if not ok:
-        result["error"] = (parsed_outer or {}).get("error") or (raw["stderr_tail"][-1] if raw["stderr_tail"] else None) or f"agy 返回状态异常（rc={raw['exit_code']}）"
+        result["error"] = agy_error
 
-    t_path = resolve_telemetry_path(loaded, telemetry_override)
-    if t_path is not None:
-        append_jsonl_locked(
-            t_path,
-            {
-                "ts": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
-                "role": "gemini-worker",
-                "model": model_id,
-                "effort": chosen_effort,
-                "task_type": norm_task,
-                "ok": ok,
-                "duration_seconds": result["duration_seconds"],
-                "conversation_id": result["conversation_id"],
-            },
-            max_entries=int((loaded.get("telemetry") or {}).get("max_entries", 500)),
-        )
+    _record_telemetry(
+        {
+            "ts": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            "role": "gemini-worker",
+            "backend": "agy",
+            "model": model_id,
+            "effort": chosen_effort,
+            "task_type": norm_task,
+            "ok": ok,
+            "duration_seconds": result["duration_seconds"],
+            "conversation_id": result["conversation_id"],
+        }
+    )
     return (0 if ok else 1), result
 
 

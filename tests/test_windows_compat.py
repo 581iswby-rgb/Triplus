@@ -212,6 +212,7 @@ class WindowsConfigurationTests(unittest.TestCase):
             which.side_effect = lambda key: str(exe) if key == "codex.exe" else None
             self.assertEqual(config.find_codex_binary(), str(exe))
 
+    @patch.object(cli, "find_gemini_binary", new=lambda: None)
     @patch.object(sys, "platform", "win32")
     def test_install_and_uninstall_preserve_other_registrations_and_config(self):
         with tempfile.TemporaryDirectory() as td, patch.object(Path, "home", return_value=Path(td)), \
@@ -276,6 +277,7 @@ class WindowsConfigurationTests(unittest.TestCase):
             self.assertIn("exit 1", buf2.getvalue())
 
             with patch.object(doctor, "find_agy_binary", return_value=None), \
+                    patch.object(doctor, "find_gemini_binary", return_value=None), \
                     patch.object(doctor, "find_codex_binary", return_value=None), \
                     patch.object(doctor.platform, "system", return_value="Windows"), \
                     patch.object(doctor.platform, "machine", return_value="AMD64"):

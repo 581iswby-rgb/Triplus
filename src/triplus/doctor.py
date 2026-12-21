@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import default_config_path, find_agy_binary, find_codex_binary, load_config, windows_powershell_path
+from .config import default_config_path, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, windows_powershell_path
 from .quota import collect_snapshot
-from .security import windows_subprocess_kwargs
+from .security import is_windows_batch_file, resolve_windows_batch_to_node, windows_subprocess_kwargs
 
 
 def _cmd_line(args: list[str], timeout: int = 10) -> tuple[bool, str]:
@@ -72,6 +72,27 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
     else:
         checks.append({"name": "agy_cli", "ok": False, "detail": "未找到 agy（可设置 TRIPLUS_AGY_BIN）"})
 
+    gemini_bin = find_gemini_binary(loaded)
+    if gemini_bin:
+        prefix = (resolve_windows_batch_to_node(Path(gemini_bin))
+                  if is_windows_batch_file(gemini_bin) else [gemini_bin])
+        ok_g, ver_g = _cmd_line([*prefix, "--version"]) if prefix else (False, "无法解析批处理入口")
+        checks.append(
+            {
+                "name": "gemini_cli",
+                "ok": ok_g,
+                "detail": f"{gemini_bin} ({ver_g})",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "name": "gemini_cli",
+                "ok": False,
+                "detail": "未检测到独立 gemini CLI（可选；安装 @google/gemini-cli 或设置 TRIPLUS_GEMINI_BIN 后可在 agy 额度不足时替代 Neon）",
+            }
+        )
+
     codex_bin = find_codex_binary(loaded)
     if codex_bin:
         ok_v, ver = _cmd_line([codex_bin, "--version"])
@@ -102,6 +123,19 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
             "name": "antigravity_registration",
             "ok": bool(reg_hits),
             "detail": ", ".join(reg_hits) if reg_hits else "未在 ~/.gemini/config/ 检测到 triplus 注册（运行 `triplus install` 注册）",
+        }
+    )
+
+    gemini_skill = Path.home() / ".gemini" / "skills" / "triplus" / "SKILL.md"
+    checks.append(
+        {
+            "name": "gemini_cli_skill",
+            "ok": gemini_skill.is_file(),
+            "detail": (
+                str(gemini_skill)
+                if gemini_skill.is_file()
+                else "未注册到 ~/.gemini/skills/triplus（可选；运行 `triplus install --with-gemini-cli` 启用 Gemini CLI 主控接管）"
+            ),
         }
     )
 
@@ -145,7 +179,7 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
             }
         )
 
-    overall_ok = all(c["ok"] for c in checks if c["name"] not in ("macos_swift_toolchain",))
+    overall_ok = all(c["ok"] for c in checks if c["name"] not in ("macos_swift_toolchain", "gemini_cli", "gemini_cli_skill"))
     return {"version": __version__, "ok": overall_ok, "checks": checks}
 
 

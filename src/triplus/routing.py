@@ -4,6 +4,10 @@ Routing principles:
 - All visible Gemini, Claude, and Codex models are considered.
 - Gemini prefers `gemini-4-neon` by default and `gemini-4-carbon` for writing tasks;
   `gemini-helium` / `gemini-4-hydrogen` serve as lightweight or low-quota options.
+- Standalone Gemini CLI (`gemini`) serves as a fallback backend replacing `gemini-4-neon`
+  when Antigravity Gemini bucket drops to <= critical_threshold_pct (or Antigravity is unavailable);
+  writing tasks keep `gemini-4-carbon` while Antigravity quota > 0% and only fall back to
+  Gemini CLI when exhausted (0%) or unavailable.
 - Claude covers `claude-opus-5-5` (high-risk/final) and `claude-sonnet-5-5` (lighter/low-quota).
 - Codex ranks visible models by configured weight, explicitly downweighting `gpt-6.2-*`.
 - Callers supply explicit task_type/tier/complexity (no fragile keyword-regex guessing).
@@ -97,14 +101,43 @@ def _bucket_pct(quota_snapshot: dict[str, Any] | None, agent_key: str) -> tuple[
     return (float(pct) if isinstance(pct, (int, float)) else None), health, allowed
 
 
+def _antigravity_ok(quota_snapshot: dict[str, Any] | None) -> bool | None:
+    if not isinstance(quota_snapshot, dict):
+        return None
+    ag = quota_snapshot.get("antigravity")
+    if isinstance(ag, dict) and "ok" in ag:
+        return bool(ag["ok"])
+    return True
+
+
+def _resolve_cli_available(quota_snapshot: dict[str, Any] | None, explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    if isinstance(quota_snapshot, dict):
+        neon_info = ((quota_snapshot.get("routing") or {}).get("agents") or {}).get("neon") or {}
+        if isinstance(neon_info.get("fallback_cli_available"), bool):
+            return bool(neon_info["fallback_cli_available"])
+    return False
+
+
 def _pick_gemini(
-    *, task_type: str, tier: str, complexity: str, quota_pct: float | None, warn_pct: float, crit_pct: float, cfg: dict[str, Any]
+    *,
+    task_type: str,
+    tier: str,
+    complexity: str,
+    quota_pct: float | None,
+    ag_ok: bool | None,
+    warn_pct: float,
+    crit_pct: float,
+    cli_available: bool,
+    cfg: dict[str, Any],
 ) -> dict[str, Any]:
     gcfg = cfg.get("gemini") or DEFAULT_CONFIG["gemini"]
     families = gcfg.get("families") or DEFAULT_CONFIG["gemini"]["families"]
     default_fam = str(gcfg.get("default_family", "gemini-4-neon"))
     writing_fam = str(gcfg.get("writing_family", "gemini-4-carbon"))
     light_fams = list(gcfg.get("lightweight_families") or ["gemini-helium", "gemini-4-hydrogen"])
+    fcfg = gcfg.get("cli_fallback") or DEFAULT_CONFIG["gemini"]["cli_fallback"]
 
     if task_type == "writing":
         chosen = writing_fam if writing_fam in families else default_fam
@@ -114,9 +147,68 @@ def _pick_gemini(
         reason = "默认偏好 Gemini 4 Neon"
 
     desired = {"low": "low", "medium": "medium", "high": "high", "extreme": "xhigh"}[complexity]
+
+    # 1A + 2A + 3A: standalone Gemini CLI fallback policy
+    replaces = set(fcfg.get("replaces_families", ["gemini-4-neon"]))
+    writing_on_exhausted = bool(fcfg.get("writing_fallback_on_exhausted", True))
+
+    can_fallback = bool(fcfg.get("enabled", True)) and cli_available and (
+        chosen in replaces or (task_type == "writing" and writing_on_exhausted)
+    )
+    use_cli = False
+    fb_reason = ""
+    if can_fallback:
+        if chosen in replaces:
+            if ag_ok is False:
+                use_cli = True
+                fb_reason = f"Antigravity 不可用，改由本机 Gemini CLI 替代 {chosen} 运行"
+            elif quota_pct is not None and quota_pct <= crit_pct:
+                use_cli = True
+                fb_reason = (
+                    f"Antigravity Gemini 桶剩余 {quota_pct:.1f}%（<={crit_pct:.0f}% 警戒线），"
+                    f"改由本机 Gemini CLI 替代 {chosen} 运行"
+                )
+        elif task_type == "writing" and writing_on_exhausted:
+            if ag_ok is False:
+                use_cli = True
+                fb_reason = "Antigravity 不可用，文字任务兜底改由本机 Gemini CLI 运行"
+            elif quota_pct is not None and quota_pct <= 0:
+                use_cli = True
+                fb_reason = "Antigravity Gemini 桶已耗尽（0.0%），文字任务兜底改由本机 Gemini CLI 运行"
+
+    if use_cli:
+        models_map = (families.get(chosen) or {}).get("models_by_effort") or {}
+        supported = [e for e in EFFORT_LADDER if e in models_map] or list(models_map)
+        agy_effort = _clamp_effort(desired, supported)
+        agy_model = str(models_map.get(agy_effort) or f"{chosen}-{agy_effort}")
+        cli_map = fcfg.get("models_by_effort") or {}
+        raw_cli_model = cli_map.get(desired)
+        cli_model = str(raw_cli_model).strip() if raw_cli_model else None
+        if cli_model and cli_model.lower() in ("auto", "default"):
+            cli_model = None
+        display_model = cli_model or "gemini-cli (auto)"
+        alts = [chosen, *[f for f in [default_fam, writing_fam, *light_fams] if f != chosen and f in families]]
+        return {
+            "backend": "gemini-cli",
+            "family": "gemini-cli",
+            "model": display_model,
+            "cli_model": cli_model,
+            "effort": desired,
+            "replaces_agy_family": chosen,
+            "replaces_agy_model": agy_model,
+            "reason": fb_reason,
+            "alternatives": list(dict.fromkeys(alts)),
+        }
+
     quota_note = "额度充足"
     if quota_pct is not None and quota_pct <= crit_pct:
-        quota_note = f"Gemini 桶剩余 {quota_pct:.1f}%（<={crit_pct:.0f}% 警戒线），降档节能"
+        if task_type == "writing" and quota_pct > 0 and can_fallback:
+            quota_note = (
+                f"Gemini 桶剩余 {quota_pct:.1f}%（>0%，文字任务保留 4 Carbon 降档节能；"
+                "耗尽后自动兜底 Gemini CLI）"
+            )
+        else:
+            quota_note = f"Gemini 桶剩余 {quota_pct:.1f}%（<={crit_pct:.0f}% 警戒线），降档节能"
         if task_type != "writing" and tier == "T1":
             chosen = next((f for f in reversed(light_fams) if f in families), chosen)
         desired = "low"
@@ -134,7 +226,10 @@ def _pick_gemini(
         orch = (gcfg.get("orchestrator_models") or {}).get("carbon" if task_type == "writing" else "neon")
         if orch:
             alts.append(str(orch))
+    if can_fallback:
+        alts.append("gemini-cli")
     return {
+        "backend": "agy",
         "family": chosen,
         "model": str(models_map.get(effort) or f"{chosen}-{effort}"),
         "effort": effort,
@@ -263,6 +358,7 @@ def evaluate_route(
     complexity: str | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     cfg: dict[str, Any] | None = None,
+    gemini_cli_available: bool | None = None,
 ) -> dict[str, Any]:
     """Deterministically evaluate models & reasoning effort from explicit task parameters + quotas."""
     loaded = cfg if cfg is not None else load_config()
@@ -281,6 +377,8 @@ def evaluate_route(
     gem_pct, gem_health, _ = _bucket_pct(quota_snapshot, "neon")
     cl_pct, cl_health, _ = _bucket_pct(quota_snapshot, "opus")
     cx_pct, cx_health, cx_allowed = _bucket_pct(quota_snapshot, "codex")
+    ag_ok = _antigravity_ok(quota_snapshot)
+    cli_avail = _resolve_cli_available(quota_snapshot, gemini_cli_available)
 
     return {
         "task_type": norm_task,
@@ -292,13 +390,24 @@ def evaluate_route(
             "included": quota_snapshot is not None,
             "gemini_min_pct": gem_pct,
             "gemini_health": gem_health,
+            "gemini_cli_available": cli_avail,
             "claude_min_pct": cl_pct,
             "claude_health": cl_health,
             "codex_min_pct": cx_pct,
             "codex_health": cx_health,
         },
         "recommendations": {
-            "gemini": _pick_gemini(task_type=norm_task, tier=norm_tier, complexity=norm_comp, quota_pct=gem_pct, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
+            "gemini": _pick_gemini(
+                task_type=norm_task,
+                tier=norm_tier,
+                complexity=norm_comp,
+                quota_pct=gem_pct,
+                ag_ok=ag_ok,
+                warn_pct=warn_pct,
+                crit_pct=crit_pct,
+                cli_available=cli_avail,
+                cfg=loaded,
+            ),
             "claude": _pick_claude(task_type=norm_task, tier=norm_tier, complexity=norm_comp, quota_pct=cl_pct, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
             "codex": _pick_codex(task_type=norm_task, tier=norm_tier, complexity=norm_comp, quota_pct=cx_pct, allowed_usage=cx_allowed, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
         },
@@ -308,11 +417,13 @@ def evaluate_route(
 def format_route(plan: dict[str, Any]) -> str:
     rec = plan["recommendations"]
     g, c, x = rec["gemini"], rec["claude"], rec["codex"]
+    g_backend = g.get("backend", "agy")
+    g_meta = f"backend={g_backend}, effort={g['effort']}" if g_backend != "agy" else f"effort={g['effort']}"
     return "\n".join(
         [
             f"Triplus 动态路由建议  |  类型: {plan['task_type']}  |  级别: {plan['tier']}  |  复杂度: {plan['complexity']}  |  纪律: {plan['engineering_discipline']}",
             "-" * 76,
-            f"[Gemini]  {g['model']:<28} (effort={g['effort']})  |  {g['reason']}",
+            f"[Gemini]  {g['model']:<28} ({g_meta})  |  {g['reason']}",
             f"[Claude]  {c['model']:<28} (gate={c['gate']}, effort={c['effort']})  |  {c['reason']}",
             f"[Codex ]  {(x['model'] or 'paused'):<28} (effort={x['effort'] or '-'}, status={x['status']})  |  {x['reason']}",
             "-" * 76,

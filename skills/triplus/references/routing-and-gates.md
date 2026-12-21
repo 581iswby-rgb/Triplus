@@ -11,6 +11,7 @@
 | **Gemini Orchestrator** | `neon` (`gemini-pro-orchestrator-neon`) / `carbon` (`gemini-pro-orchestrator`) | `75` | 复杂多步编排备选 |
 | **Gemini Helium** | `low` / `medium` / `high` / `xhigh` (`gemini-helium-*`) | `70` | 均衡快反 / Gemini 桶预警降级备选 |
 | **Gemini 4 Hydrogen** | `low` / `medium` / `high` / `xhigh` (`gemini-4-hydrogen-*`) | `60` | 轻量批处理 / 低额度节能备选 |
+| **Gemini CLI（溢出后端）** | 本机 `gemini` CLI（默认不传 `-m` 走 Auto；可在 `cli_fallback.models_by_effort` 按档位固定） | 备用 | **Neon 溢出替代**：`agy` Gemini 桶 `<= 10%` 或 `agy` 不可用/限流时替代 Neon；`writing` 仅在 `0%` 或报错时兜底 |
 
 ### 1.2 Claude 族（Antigravity Claude/GPT 桶）
 
@@ -62,8 +63,8 @@
 ## 3. 声明式配置（`~/.config/triplus/config.json`）
 
 运行 `triplus config init` 生成默认配置文件（`schema_version: "2.0"`，权限 `0600`），可自定义：
-- `binaries.agy` / `binaries.codex`：覆盖自动探测的 CLI 路径（也支持 `TRIPLUS_AGY_BIN`、`TRIPLUS_CODEX_BIN` 环境变量）；
-- `gemini.default_family` / `writing_family` / `lightweight_families` / `families`；
+- `binaries.agy` / `binaries.codex` / `binaries.gemini`：覆盖自动探测的 CLI 路径（也支持 `TRIPLUS_AGY_BIN`、`TRIPLUS_CODEX_BIN`、`TRIPLUS_GEMINI_BIN` 环境变量）；
+- `gemini.default_family` / `writing_family` / `lightweight_families` / `families` / `cli_fallback`（`enabled`、`replaces_families`、`writing_fallback_on_exhausted`、`auto_check_quota`、`models_by_effort`、`sandbox`、`timeout_seconds`）；
 - `reviewer.default_family` / `fallback_family` / `families` / `models_by_effort` / `default_effort`；
 - `executor.high_difficulty_model` / `low_difficulty_model` / `vision_model` / `lightweight_model` / `allowed_models` / `model_weights` / `downweighted_prefixes` / `auto_max_effort` / `default_sandbox` / `forbidden_paths`；
 - `quota.warn_threshold_pct` / `critical_threshold_pct` / `timeout_seconds`；
@@ -106,7 +107,9 @@
 | 环境体检 | `triplus doctor` |
 | 动态路由与思考强度计算 | `triplus route --task-type code\|writing\|vision\|review\|general --tier T1\|T2\|T3 [--complexity low\|medium\|high\|extreme]` |
 | 额度摘要 / JSON / HTML | `triplus quota --summary` / `--json` / `--html -` |
-| Gemini 调用（文字默认 4 Carbon） | `triplus gemini --task-type writing --effort medium --prompt <text>` |
+| Gemini 调用（默认 `auto`；低额/限流替代 Neon 切 Gemini CLI） | `triplus gemini --task-type code --check-quota --prompt <text>` / `--backend gemini-cli` |
+| Gemini 文字委派（优先 4 Carbon，耗尽兜底 Gemini CLI） | `triplus gemini --task-type writing --effort medium --prompt <text>` |
+| 注册 Gemini CLI 主控 Skill | `triplus install --with-gemini-cli` |
 | Claude 审核（Opus / Sonnet） | `triplus claude --stage kickoff\|drift\|final --model opus\|sonnet --effort low\|medium\|high --workdir <dir> --prompt <text>` |
 | Codex 执行（全可见模型） | `triplus codex --model gpt-6.3-astra\|gpt-6.1-sol\|gpt-6.1-terra\|gpt-6-luna --effort <lvl> --workdir <dir> --prompt <text>` |
 | Codex 返工 | `triplus codex --model <m> --effort <lvl> --workdir <dir> --resume <thread_id> --prompt <feedback>` |

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +14,9 @@ from typing import Any
 
 from . import __version__
 from .codex import run_codex_task
-from .config import default_config_path, load_config, windows_powershell_path, write_default_config
+from .config import default_config_path, find_gemini_binary, load_config, windows_powershell_path, write_default_config
 from .doctor import format_doctor, run_doctor
+from .gemini_cli import ALLOWED_GEMINI_BACKENDS
 from .opus import ALLOWED_GEMINI_MODES, ALLOWED_STAGES, run_gemini_task, run_opus_review
 from .quota import collect_snapshot, format_summary, render_html
 from .routing import CANONICAL_TASK_TYPES, evaluate_route, format_route
@@ -73,6 +76,75 @@ def _update_gemini_skills_json(skills_root: Path, *, remove: bool = False) -> Pa
 
     cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return cfg_path
+
+
+def _sync_gemini_cli_skill(skill_dir: Path, *, remove: bool = False) -> tuple[Path, str]:
+    """Install or remove the Triplus Agent Skill under ~/.gemini/skills/triplus for Gemini CLI."""
+    target = Path.home() / ".gemini" / "skills" / "triplus"
+    marker = target / ".triplus-managed"
+    resolved_src = skill_dir.resolve()
+
+    def _is_managed_symlink() -> bool:
+        if not target.is_symlink():
+            return False
+        try:
+            return target.resolve(strict=False) == resolved_src
+        except OSError:
+            return False
+
+    def _manifest() -> dict[str, str]:
+        return {
+            p.relative_to(target).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in target.rglob("*") if p != marker and p.is_file() and not p.is_symlink()
+        }
+
+    def _is_managed_copy() -> bool:
+        if target.is_symlink() or not target.is_dir() or not marker.is_file() or marker.is_symlink():
+            return False
+        try:
+            info = json.loads(marker.read_text(encoding="utf-8"))
+            return (
+                isinstance(info, dict)
+                and info.get("managed_by") == "triplus"
+                and info.get("source") == str(resolved_src)
+                and not any(p.is_symlink() for p in target.rglob("*"))
+                and info.get("files") == _manifest()
+            )
+        except (OSError, ValueError):
+            return False
+
+    if remove:
+        if _is_managed_symlink():
+            target.unlink()
+            return target, "removed"
+        if _is_managed_copy():
+            shutil.rmtree(target)
+            return target, "removed"
+        if target.exists() or target.is_symlink():
+            return target, "preserved-unmanaged"
+        return target, "absent"
+
+    if target.exists() or target.is_symlink():
+        if _is_managed_symlink():
+            return target, "linked"
+        elif _is_managed_copy():
+            shutil.rmtree(target)
+        else:
+            raise ValueError(f"检测到非 Triplus 管理的目录，已保留原样：{target}")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            target.symlink_to(resolved_src)
+            return target, "linked"
+        except OSError:
+            pass
+    shutil.copytree(resolved_src, target)
+    marker.write_text(
+        json.dumps({"managed_by": "triplus", "source": str(resolved_src), "files": _manifest()}, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target, "copied"
 
 
 def _cmd_quota(args: argparse.Namespace) -> int:
@@ -192,6 +264,10 @@ def _cmd_gemini(args: argparse.Namespace) -> int:
         effort=args.effort,
         task_type=args.task_type,
         mode=args.mode,
+        backend=args.backend,
+        check_quota=True if args.check_quota else None,
+        allow_yolo=args.allow_yolo,
+        cli_model=args.cli_model,
         context_text=context_text,
         workdir=args.workdir,
         conversation_id=args.conversation,
@@ -218,6 +294,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
             complexity=args.complexity,
             quota_snapshot=snap,
             cfg=cfg,
+            gemini_cli_available=bool(find_gemini_binary(cfg)),
         )
     except ValueError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
@@ -345,21 +422,37 @@ def _cmd_config(args: argparse.Namespace) -> int:
 def _cmd_install(args: argparse.Namespace) -> int:
     root = _repo_root()
     skills_dir = root / "skills"
-    if not (skills_dir / "triplus" / "SKILL.md").is_file():
+    triplus_skill = skills_dir / "triplus"
+    if not (triplus_skill / "SKILL.md").is_file():
         print(f"未在 {skills_dir} 找到 triplus/SKILL.md，请在 Triplus 仓库内运行。")
         return 1
     cfg_path = _update_gemini_skills_json(skills_dir, remove=False)
     print(f"已注册全局 Antigravity Skill 索引：{cfg_path} -> {skills_dir}")
+    if getattr(args, "with_gemini_cli", False):
+        try:
+            target, action = _sync_gemini_cli_skill(triplus_skill, remove=False)
+            print(f"已为 Gemini CLI 注册 Agent Skill（{action}）：{target}")
+        except ValueError as exc:
+            print(f"Gemini CLI Skill 注册跳过：{exc}")
+            return 1
+    elif find_gemini_binary() and not (Path.home() / ".gemini" / "skills" / "triplus" / "SKILL.md").is_file():
+        print("提示：检测到本机已安装 Gemini CLI，可运行 `triplus install --with-gemini-cli` 启用 Gemini CLI 主控接管。")
     if args.init_config:
         c = write_default_config(overwrite=False)
         print(f"已确保默认配置存在：{c}")
     return 0
 
 
-def _cmd_uninstall(_args: argparse.Namespace) -> int:
+def _cmd_uninstall(args: argparse.Namespace) -> int:
     root = _repo_root()
     cfg_path = _update_gemini_skills_json(root / "skills", remove=True)
     print(f"已从 {cfg_path} 移除 Triplus 索引条目。")
+    if getattr(args, "with_gemini_cli", False):
+        target, status = _sync_gemini_cli_skill(root / "skills" / "triplus", remove=True)
+        if status == "removed":
+            print(f"已移除 Gemini CLI Agent Skill：{target}")
+        elif status == "preserved-unmanaged":
+            print(f"已保留非 Triplus 管理的目录：{target}")
     return 0
 
 
@@ -407,6 +500,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_g.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
     p_g.add_argument("--task-type", help=f"任务类型（{', '.join(CANONICAL_TASK_TYPES)} 等；writing 默认选 4 Carbon）")
     p_g.add_argument("--mode", choices=ALLOWED_GEMINI_MODES, default="plan")
+    p_g.add_argument("--backend", choices=ALLOWED_GEMINI_BACKENDS, default="auto", help="执行后端：auto（默认 agy，额度不足/限流时替代 Neon 切 gemini-cli）/ agy / gemini-cli")
+    p_g.add_argument("--cli-model", help="显式指定 Gemini CLI 的 -m 模型名（默认省略，交由 Gemini CLI Auto 路由）")
+    p_g.add_argument("--check-quota", action="store_true", help="调用前先检查 Antigravity 实时额度，低于警戒线直接切换 Gemini CLI")
+    p_g.add_argument("--allow-yolo", action="store_true", help="仅配合 --mode auto 显式允许 Gemini CLI --approval-mode yolo（默认安全降级为 auto_edit）")
     p_g.add_argument("--prompt")
     p_g.add_argument("--prompt-file")
     p_g.add_argument("--context-file")
@@ -472,9 +569,11 @@ def build_parser() -> argparse.ArgumentParser:
     # install / uninstall
     p_in = sub.add_parser("install", help="向 ~/.gemini/config/skills.json 注册本仓库的 Triplus Skill")
     p_in.add_argument("--init-config", action="store_true")
+    p_in.add_argument("--with-gemini-cli", action="store_true", help="同时注册到 ~/.gemini/skills/triplus，供独立 Gemini CLI 主控接管")
     p_in.set_defaults(func=_cmd_install)
 
     p_un = sub.add_parser("uninstall", help="从 ~/.gemini/config/skills.json 移除 Triplus 索引")
+    p_un.add_argument("--with-gemini-cli", action="store_true", help="同时移除由 Triplus 管理的 ~/.gemini/skills/triplus")
     p_un.set_defaults(func=_cmd_uninstall)
 
     return parser

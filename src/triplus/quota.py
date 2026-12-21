@@ -14,7 +14,6 @@ import datetime as dt
 import json
 import os
 import queue
-import signal
 import subprocess
 import sys
 import tempfile
@@ -24,9 +23,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, load_config, resolve_telemetry_path
+from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path
 from .routing import rank_codex_models
-from .security import escape_html_text, redact_sensitive, windows_subprocess_kwargs
+from .security import escape_html_text, redact_sensitive, terminate_process_tree as _terminate_process_tree, windows_subprocess_kwargs
 
 
 def _local_tz() -> dt.tzinfo:
@@ -84,44 +83,6 @@ def format_reset(target: dt.datetime | None, now: dt.datetime) -> dict[str, Any]
         "countdown": countdown,
         "seconds_until_reset": delta_sec,
     }
-
-
-def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True, encoding="utf-8", errors="replace",
-                timeout=5, check=False, **windows_subprocess_kwargs(),
-            )
-        elif os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        else:
-            proc.terminate()
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        try:
-            if os.name == "posix":
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            else:
-                proc.kill()
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        try:
-            proc.wait(timeout=1)
-        except Exception:
-            pass
 
 
 def fetch_antigravity_quota(
@@ -407,6 +368,7 @@ def compute_routing(
     low_model: str = "gpt-6.1-sol",
     allowed_models: list[str] | None = None,
     cfg: dict[str, Any] | None = None,
+    gemini_cli_available: bool = False,
 ) -> dict[str, Any]:
     loaded = cfg if cfg is not None else DEFAULT_CONFIG
     gcfg = loaded.get("gemini") or DEFAULT_CONFIG["gemini"]
@@ -463,12 +425,41 @@ def compute_routing(
 
     gem_default = str(gcfg.get("default_family", "gemini-4-neon"))
     gem_writing = str(gcfg.get("writing_family", "gemini-4-carbon"))
+    gem_fcfg = gcfg.get("cli_fallback") or DEFAULT_CONFIG["gemini"]["cli_fallback"]
+    gem_fb_enabled = bool(gem_fcfg.get("enabled", True)) and (
+        "gemini-4-neon" in gem_fcfg.get("replaces_families", ["gemini-4-neon"])
+    )
+    gem_can_fb = gem_fb_enabled and gemini_cli_available
+    gem_note: str | None = None
     if not ag.get("ok"):
-        gem_policy = "unavailable"
+        if gem_can_fb:
+            gem_policy = "fallback-gemini-cli"
+            gem_backend = "gemini-cli"
+            gem_note = "Antigravity 不可用，Neon 建议切换本机 Gemini CLI（--backend gemini-cli）替代运行"
+        else:
+            gem_policy = "unavailable"
+            gem_backend = "agy"
+    elif neon_min is not None and neon_min <= crit_threshold:
+        if gem_can_fb:
+            gem_policy = "fallback-gemini-cli"
+            gem_backend = "gemini-cli"
+            gem_note = (
+                f"Antigravity Gemini 桶剩余 {neon_min:.0f}%（<={crit_threshold:.0f}%），"
+                "Neon 建议切换本机 Gemini CLI 替代运行（文字任务余额 >0% 时保留 4 Carbon）"
+            )
+        else:
+            gem_policy = "conserve-helium-hydrogen"
+            gem_backend = "agy"
+            gem_note = (
+                f"Antigravity Gemini 桶剩余 {neon_min:.0f}%（<={crit_threshold:.0f}%），"
+                "建议降档节能或安装本机 Gemini CLI 作为 Neon 备用后端"
+            )
     elif neon_min is not None and neon_min < warn_threshold:
         gem_policy = "conserve-helium-hydrogen"
+        gem_backend = "agy"
     else:
         gem_policy = "prefer-neon-carbon"
+        gem_backend = "agy"
 
     ranked = rank_codex_models(loaded)
     if allowed_models is not None:
@@ -496,6 +487,9 @@ def compute_routing(
                 "min_remaining_pct": neon_min,
                 "health": neon_health,
                 "recommended_policy": gem_policy,
+                "active_backend": gem_backend,
+                "fallback_cli_available": gemini_cli_available,
+                "fallback_enabled": gem_fb_enabled,
                 "preferred_general_family": gem_default,
                 "preferred_writing_family": gem_writing,
                 "available_families": sorted((gcfg.get("families") or {}).keys()),
@@ -521,7 +515,7 @@ def compute_routing(
                 "downweighted_models": downweighted_models,
             },
         },
-        "advisories": [codex_note, opus_note],
+        "advisories": [adv for adv in (gem_note, codex_note, opus_note) if adv],
     }
 
 
@@ -603,6 +597,7 @@ def collect_snapshot(
     runs_file: Path | None = None,
     agy_bin: str | None = None,
     codex_bin: str | None = None,
+    gemini_bin: str | None = None,
 ) -> dict[str, Any]:
     loaded = cfg if cfg is not None else load_config()
     qcfg = loaded.get("quota") or {}
@@ -617,6 +612,7 @@ def collect_snapshot(
 
     resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
     resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
+    resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
     t_path = runs_file if runs_file is not None else resolve_telemetry_path(loaded)
 
     now = dt.datetime.now(dt.timezone.utc)
@@ -642,6 +638,7 @@ def collect_snapshot(
         low_model=low_model,
         allowed_models=allowed_models,
         cfg=loaded,
+        gemini_cli_available=bool(resolved_gemini),
     )
     recent_runs = read_recent_runs(t_path)
 

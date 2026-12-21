@@ -15,6 +15,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "binaries": {
         "agy": None,
         "codex": None,
+        "gemini": None,
     },
     "gemini": {
         "default_family": "gemini-4-neon",
@@ -71,6 +72,20 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_effort": "medium",
         "timeout_seconds": 180,
         "max_prompt_chars": 64000,
+        "cli_fallback": {
+            "enabled": True,
+            "replaces_families": ["gemini-4-neon"],
+            "writing_fallback_on_exhausted": True,
+            "auto_check_quota": False,
+            "models_by_effort": {
+                "low": None,
+                "medium": None,
+                "high": None,
+                "xhigh": None,
+            },
+            "sandbox": False,
+            "timeout_seconds": 180,
+        },
     },
     "reviewer": {
         "default_family": "claude-opus-5-5",
@@ -268,7 +283,12 @@ def _windows_binary(name: str, configured: str | None) -> str | None:
     folders = []
     if os.environ.get("LOCALAPPDATA"):
         programs = Path(os.environ["LOCALAPPDATA"]) / "Programs"
-        apps = ("Antigravity", "Google Antigravity", "agy") if name == "agy" else ("Codex", "OpenAI/Codex")
+        apps_map = {
+            "agy": ("Antigravity", "Google Antigravity", "agy"),
+            "codex": ("Codex", "OpenAI/Codex"),
+            "gemini": ("Gemini", "Gemini CLI", "gemini"),
+        }
+        apps = apps_map.get(name, (name,))
         for app in apps:
             folders.extend((programs / app, programs / app / "bin", programs / app / "resources/app/bin"))
     if os.environ.get("APPDATA"):
@@ -335,4 +355,20 @@ def find_codex_binary(cfg: dict[str, Any] | None = None) -> str | None:
                 "/usr/local/bin/codex",
             ]
         )
+    return _first_executable(candidates)
+
+
+def find_gemini_binary(cfg: dict[str, Any] | None = None) -> str | None:
+    cfg_bin = ((cfg or {}).get("binaries") or {}).get("gemini")
+    if sys.platform == "win32":
+        return _windows_binary("gemini", cfg_bin)
+    candidates: list[str | None] = [
+        os.environ.get("TRIPLUS_GEMINI_BIN"),
+        cfg_bin,
+        shutil.which("gemini"),
+        str(Path.home() / ".local/bin/gemini"),
+        str(Path.home() / ".npm-global/bin/gemini"),
+        "/opt/homebrew/bin/gemini",
+        "/usr/local/bin/gemini",
+    ]
     return _first_executable(candidates)
