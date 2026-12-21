@@ -142,18 +142,19 @@ class GeminiCliFallbackTests(unittest.TestCase):
 
     def test_cli_response_validation_and_model_detection(self) -> None:
         with tempfile.TemporaryDirectory() as td, patch("subprocess.Popen") as popen:
+            work = Path(td).resolve()
             popen.return_value.returncode = 0
             for output in ({"type": "init"}, {"response": "  "}, {"status": "error", "response": "partial"}):
                 popen.return_value.communicate.return_value = (json.dumps(output), "")
                 rc, out = opus.run_gemini_task(
-                    prompt="test", backend="gemini-cli", workdir=td, gemini_bin="gemini", telemetry_override="",
+                    prompt="test", backend="gemini-cli", workdir=work, gemini_bin="gemini", telemetry_override="",
                 )
                 self.assertEqual(rc, 1, out)
                 self.assertFalse(out["ok"])
             payload = {"model": "auto", "response": "完成", "stats": {"models": {"selected-model": {}}}}
             popen.return_value.communicate.return_value = (json.dumps(payload, indent=2), "")
             rc, out = opus.run_gemini_task(
-                prompt="test", backend="gemini-cli", workdir=td, gemini_bin="gemini", telemetry_override="",
+                prompt="test", backend="gemini-cli", workdir=work, gemini_bin="gemini", telemetry_override="",
             )
             self.assertEqual(rc, 0, out)
             self.assertEqual(out["model"], "selected-model")
@@ -161,12 +162,14 @@ class GeminiCliFallbackTests(unittest.TestCase):
 
     def test_unresolved_batch_is_not_launched(self) -> None:
         with tempfile.TemporaryDirectory() as td, patch("subprocess.Popen") as popen:
-            shim = Path(td) / "gemini.cmd"
+            work = Path(td).resolve()
+            shim = work / "gemini.cmd"
             shim.write_text("@echo off", encoding="utf-8")
             rc, out = opus.run_gemini_task(
-                prompt="test", backend="gemini-cli", workdir=td, gemini_bin=str(shim), telemetry_override="",
+                prompt="test", backend="gemini-cli", workdir=work, gemini_bin=str(shim), telemetry_override="",
             )
             self.assertEqual(rc, 2, out)
+            self.assertIn("批处理入口", out["error"])
             popen.assert_not_called()
 
     def test_modified_skill_copy_is_preserved(self) -> None:
