@@ -12,7 +12,7 @@ Triplus bridges **Antigravity** (all available **Gemini** & **Claude** models) a
 flowchart LR
     U["User Request"] --> N["Gemini 4 Neon\nSupervisor & Verifier"]
     N -->|"1. Check real-time quota"| Q["Quota Engine\n(agy usage + codex app-server)"]
-    N -->|"2. T2 Kickoff / T3 Kickoff+Final\n(Read-only --mode plan)"| O["Claude Opus 5.5\nDirection & Tone Reviewer"]
+    N -->|"2. T2 Kickoff / T3 Kickoff+Final\n(Read-only --mode plan)"| O["Claude Sonnet / Opus 5.5\nDirection & Tone Reviewer"]
     O -->|"Structured JSON Verdict"| N
     N -->|"3. High: gpt-6.3-astra\nLow/Fallback: gpt-6.1-sol\n(workspace-write)"| C["Codex Plus CLI\nDirect Executor"]
     C -->|"Files + thread_id"| N
@@ -27,7 +27,7 @@ All visible models across **Gemini**, **Claude**, and **Codex** are evaluated to
 | Family | Included Visible Models | Preference & Weighting | Effort Assessment |
 |---|---|---|---|
 | **Gemini** *(Antigravity Gemini bucket)* | `4 Neon`, `4 Carbon`, `Helium`, `4 Hydrogen`, `Orchestrator (Neon/Carbon)` | Default preference: **`4 Neon`**; writing/reports/prose preference: **`4 Carbon`**; lightweight/low-quota fallback: `Helium` / `4 Hydrogen` | Dynamically evaluated (`low`–`xhigh`) |
-| **Claude** *(Antigravity Claude/GPT bucket)* | `Opus 5.5`, `Sonnet 5.5` | T3 / high-risk gates prefer **`Opus 5.5`**; lighter reviews & `<20%` quota fallback use **`Sonnet 5.5`** | Dynamically evaluated (`low`–`high`) |
+| **Claude** *(Antigravity Claude/GPT bucket)* | `Opus 5.5`, `Sonnet 5.5` | Healthy T2 low/medium uncertainty uses **`Sonnet 5.5`**; T3 / high uncertainty prefers **`Opus 5.5`**; lighter reviews & `<20%` quota fallback use **`Sonnet 5.5`** | Dynamically evaluated (`low`–`high`) |
 | **Codex** *(Codex Plus pool)* | `gpt-6.3-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-luna`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-astra`, `gpt-6-sol`, `gpt-5.6-luna` | Prefer `gpt-6.3-astra` (high), `gpt-6.1-sol` (routine/fallback), `gpt-6.1-terra` (vision/GUI), `gpt-6-luna` (lightweight); **`gpt-6.2-*` series is explicitly downweighted** | Dynamically evaluated (`low`–`xhigh` auto-cap; `max` manual only) |
 
 ---
@@ -212,6 +212,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ## Security
 
 See [SECURITY.md](./SECURITY.md) for the threat model, known boundaries, and vulnerability reporting guidance.
+
+## Efficiency & Context Controls
+
+- **Uncertainty-driven routing**: pass `--uncertainty low|medium|high` to `triplus route` (defaults: T1 `low`, T2 `medium`, T3 `high`). Healthy T2 `low`/`medium` reviews default to `Sonnet 5.5` (reserving `Opus 5.5` for T3 and high-uncertainty gates); locked-spec T2 code uses `gpt-6.1-sol` and trivial T1 uses `gpt-6-luna`.
+- **Compact Context Pack**: `triplus claude` / `opus` / `codex` support `--files path:start-end` (repeatable), `--diff`, `--staged`, and `--context-budget 24000` (enforcing workdir containment and symlink safety) so sub-invocations jump straight to target hunks instead of rescanning the repo.
+- **Lossless Markdown block locking**: `triplus gemini --lock-blocks` replaces fenced code blocks and pipe tables with stable placeholders before calling Gemini and restores them byte-for-byte with integrity checks (`missing` / `duplicates`).
+- **Usage & rework observability**: `triplus stats [--days 7] [--limit 100] [--runs-file PATH] [--json]` summarizes local `runs.jsonl` token consumption, prompt cache hit rate, model share, Codex resume/rework rate, and Claude verdict distribution (fully backward-compatible with legacy telemetry entries).
 
 ## License
 

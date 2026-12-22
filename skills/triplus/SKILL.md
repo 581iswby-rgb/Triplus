@@ -215,3 +215,11 @@ triplus claude \
    ```
 2. **确认环境就绪**：运行 `triplus doctor`，确认 `gemini_cli` 与 `gemini_cli_skill` 均为 `PASS`。
 3. **启动接管**：在目标项目目录执行 `gemini`，使用 `/skills list` 确认 `triplus` 已加载后，直接按本 Skill 流程调用 `triplus route`、`triplus claude` 与 `triplus codex` 完成审核、执行与独立验收。
+
+## 效率与省 Token 协作纪律
+
+1. **按不确定性而非代码量定思考强度**：使用 `triplus route --uncertainty low|medium|high`（默认 T1 `low` / T2 `medium` / T3 `high`）。额度健康时，常规 T2 评审默认用 `Sonnet 5.5`（把 `Opus 5.5` 留给 T3 与高不确定性架构/红线），规范已锁定的 T2 实现用 `gpt-6.1-sol`，极简 T1 用 `gpt-6-luna`。
+2. **先探针，后铺开（Probe-First）**：涉及 OS 机制、外部 CLI 或未验证接口时，先用一条最小只读命令钉死事实，再派发完整实现，避免整轮返工。
+3. **派发自带紧凑 Context Pack**：调用 `triplus claude` / `triplus codex` 时优先传 `--files path:start-end`、`--diff` / `--staged` 与 `--context-budget 24000`（自动限制在 `--workdir` 内，防符号链接越界），让下游直奔目标行段，避免重复全仓搜索。
+4. **复用缓存 + 长文锁块**：同一子任务优先 `--resume <thread_id>` 复用 prompt cache；独立只读查询合并在同一轮并发执行；调用 `triplus gemini --task-type writing` 精修含数据表或代码块的长文档时加 `--lock-blocks`，自动以占位符锁定表/代码块并在返回后逐字节还原与校验完整性。
+5. **用实测数据持续调优**：定期执行 `triplus stats [--days 7] [--limit 100] [--json]` 查看 `runs.jsonl` 的 token 消耗、缓存命中率、高阶模型占比与 Codex 返工率（兼容不含 `usage` 字段的旧日志）。

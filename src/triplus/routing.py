@@ -20,6 +20,8 @@ from typing import Any
 from .config import DEFAULT_CONFIG, load_config
 
 CANONICAL_TASK_TYPES = ("general", "code", "writing", "vision", "review")
+CANONICAL_UNCERTAINTIES = ("low", "medium", "high")
+TIER_DEFAULT_UNCERTAINTY = {"T1": "low", "T2": "medium", "T3": "high"}
 EFFORT_LADDER = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 TIER_DEFAULT_COMPLEXITY = {"T1": "low", "T2": "medium", "T3": "high"}
 
@@ -125,6 +127,7 @@ def _pick_gemini(
     task_type: str,
     tier: str,
     complexity: str,
+    uncertainty: str,
     quota_pct: float | None,
     ag_ok: bool | None,
     warn_pct: float,
@@ -147,6 +150,12 @@ def _pick_gemini(
         reason = "默认偏好 Gemini 4 Neon"
 
     desired = {"low": "low", "medium": "medium", "high": "high", "extreme": "xhigh"}[complexity]
+
+    if ag_ok is not False and (quota_pct is None or quota_pct >= warn_pct):
+        if uncertainty == "low" and complexity != "extreme":
+            desired = "low"
+        elif uncertainty == "high" and complexity == "medium":
+            desired = "high"
 
     # 1A + 2A + 3A: standalone Gemini CLI fallback policy
     replaces = set(fcfg.get("replaces_families", ["gemini-4-neon"]))
@@ -239,7 +248,7 @@ def _pick_gemini(
 
 
 def _pick_claude(
-    *, task_type: str, tier: str, complexity: str, quota_pct: float | None, warn_pct: float, crit_pct: float, cfg: dict[str, Any]
+    *, task_type: str, tier: str, complexity: str, uncertainty: str, quota_pct: float | None, warn_pct: float, crit_pct: float, cfg: dict[str, Any]
 ) -> dict[str, Any]:
     rcfg = cfg.get("reviewer") or DEFAULT_CONFIG["reviewer"]
     families = rcfg.get("families") or DEFAULT_CONFIG["reviewer"]["families"]
@@ -272,9 +281,12 @@ def _pick_claude(
             desired = "medium" if complexity != "low" else "low"
             reason = f"Claude 桶剩余 {quota_pct:.1f}%（<{warn_pct:.0f}% 预警线），T2 降级使用 {chosen}"
     else:
-        chosen = primary
-        desired = "high" if tier == "T3" else ("medium" if complexity != "low" else "low")
-        reason = f"{tier} 优先 {chosen}（{desired}）；轻量评审可选 {fallback}"
+        chosen = fallback if tier == "T2" and uncertainty != "high" else primary
+        desired = "high" if tier == "T3" else ("low" if uncertainty == "low" and complexity == "low" else "medium")
+        if chosen == fallback:
+            reason = f"{tier} 常规/低不确定性优先 {chosen}（{desired}）；高不确定性或架构红线可升级 {primary}"
+        else:
+            reason = f"{tier} 优先 {chosen}（{desired}）；轻量评审可选 {fallback}"
 
     fam_map = (families.get(chosen) or {}).get("models_by_effort") or (rcfg.get("models_by_effort") or {})
     effort = _clamp_effort(desired, [e for e in EFFORT_LADDER if e in fam_map] or list(fam_map))
@@ -289,7 +301,7 @@ def _pick_claude(
 
 
 def _pick_codex(
-    *, task_type: str, tier: str, complexity: str, quota_pct: float | None, allowed_usage: bool, warn_pct: float, crit_pct: float, cfg: dict[str, Any]
+    *, task_type: str, tier: str, complexity: str, uncertainty: str, quota_pct: float | None, allowed_usage: bool, warn_pct: float, crit_pct: float, cfg: dict[str, Any]
 ) -> dict[str, Any]:
     ecfg = cfg.get("executor") or DEFAULT_CONFIG["executor"]
     allowed = ecfg.get("allowed_models") or DEFAULT_CONFIG["executor"]["allowed_models"]
@@ -321,21 +333,28 @@ def _pick_codex(
         chosen = _first([light_m, low_m, vision_m]) if (low_q and tier == "T1") else vision_m
         reason = f"视觉/GUI 任务优先选用 {chosen}"
     elif tier == "T1":
-        chosen = _first([light_m, low_m, high_m]) if (low_q and complexity == "low") else _first([low_m, light_m, high_m])
+        chosen = _first([light_m, low_m, high_m]) if (uncertainty == "low" and complexity == "low") else _first([low_m, light_m, high_m])
         reason = f"T1 优先 {chosen}（6.2 系列已降权）"
     elif tier == "T2":
-        chosen = _first([low_m, light_m, high_m]) if (low_q or task_type == "writing") else _first([high_m, low_m])
-        reason = f"T2 选用 {chosen}" + ("（低额度/文字辅任务降级）" if (low_q or task_type == "writing") else "（6.2 系列已降权）")
+        chosen = _first([low_m, light_m, high_m]) if (uncertainty == "low" or low_q or task_type == "writing") else _first([high_m, low_m])
+        if uncertainty == "low" and not low_q and task_type != "writing":
+            suffix = "（低不确定性/规范已锁定，优先高性价比）"
+        elif low_q or task_type == "writing":
+            suffix = "（低额度/文字辅任务降级）"
+        else:
+            suffix = "（6.2 系列已降权）"
+        reason = f"T2 选用 {chosen}{suffix}"
     else:
         chosen = _first([low_m, light_m, high_m]) if crit_q else _first([high_m, low_m])
         reason = f"T3 选用 {chosen}" + ("（警戒线保守降级）" if crit_q else "（旗舰优先，6.2 系列已降权）")
 
-    desired = {"T1": "low" if complexity == "low" else "medium", "T2": "high" if complexity in ("high", "extreme") else "medium", "T3": "xhigh" if complexity == "extreme" else "high"}[tier]
+    if tier == "T2":
+        desired = ("low" if complexity == "low" else "medium") if chosen == low_m else ("high" if uncertainty == "high" or complexity in ("high", "extreme") else "medium")
+    else:
+        desired = {"T1": "low" if complexity == "low" else "medium", "T3": "xhigh" if complexity == "extreme" else "high"}[tier]
     if low_q and chosen == high_m:
         desired = _step_down_effort(desired, list(allowed.get(chosen) or EFFORT_LADDER))
         reason += f"；额度偏低，思考降为 {desired}"
-    elif low_q and tier == "T2" and chosen == low_m:
-        desired = "high" if complexity != "low" else "medium"
 
     effort = _clamp_effort(desired, list(allowed.get(chosen) or ["low", "medium", "high"]), cap=auto_cap)
     downweighted, weight = is_codex_downweighted(chosen, cfg)
@@ -356,6 +375,7 @@ def evaluate_route(
     task_type: str | None = None,
     tier: str | None = None,
     complexity: str | None = None,
+    uncertainty: str | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     cfg: dict[str, Any] | None = None,
     gemini_cli_available: bool | None = None,
@@ -374,6 +394,10 @@ def evaluate_route(
     if norm_comp not in ("low", "medium", "high", "extreme"):
         raise ValueError(f"无效的 complexity '{complexity}'，允许值: low, medium, high, extreme")
 
+    norm_uncertainty = TIER_DEFAULT_UNCERTAINTY[norm_tier] if uncertainty is None else uncertainty.strip().lower()
+    if norm_uncertainty not in CANONICAL_UNCERTAINTIES:
+        raise ValueError(f"无效的 uncertainty '{uncertainty}'，允许值: low, medium, high")
+
     gem_pct, gem_health, _ = _bucket_pct(quota_snapshot, "neon")
     cl_pct, cl_health, _ = _bucket_pct(quota_snapshot, "opus")
     cx_pct, cx_health, cx_allowed = _bucket_pct(quota_snapshot, "codex")
@@ -384,6 +408,7 @@ def evaluate_route(
         "task_type": norm_task,
         "tier": norm_tier,
         "complexity": norm_comp,
+        "uncertainty": norm_uncertainty,
         "lead_role": "gemini" if norm_task == "writing" else ("claude" if norm_task == "review" else "gemini+codex"),
         "engineering_discipline": "ponytail" if norm_task in ("code", "vision", "general") else "standard",
         "quota_context": {
@@ -400,7 +425,7 @@ def evaluate_route(
             "gemini": _pick_gemini(
                 task_type=norm_task,
                 tier=norm_tier,
-                complexity=norm_comp,
+                complexity=norm_comp, uncertainty=norm_uncertainty,
                 quota_pct=gem_pct,
                 ag_ok=ag_ok,
                 warn_pct=warn_pct,
@@ -408,8 +433,8 @@ def evaluate_route(
                 cli_available=cli_avail,
                 cfg=loaded,
             ),
-            "claude": _pick_claude(task_type=norm_task, tier=norm_tier, complexity=norm_comp, quota_pct=cl_pct, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
-            "codex": _pick_codex(task_type=norm_task, tier=norm_tier, complexity=norm_comp, quota_pct=cx_pct, allowed_usage=cx_allowed, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
+            "claude": _pick_claude(task_type=norm_task, tier=norm_tier, complexity=norm_comp, uncertainty=norm_uncertainty, quota_pct=cl_pct, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
+            "codex": _pick_codex(task_type=norm_task, tier=norm_tier, complexity=norm_comp, uncertainty=norm_uncertainty, quota_pct=cx_pct, allowed_usage=cx_allowed, warn_pct=warn_pct, crit_pct=crit_pct, cfg=loaded),
         },
     }
 
@@ -421,7 +446,7 @@ def format_route(plan: dict[str, Any]) -> str:
     g_meta = f"backend={g_backend}, effort={g['effort']}" if g_backend != "agy" else f"effort={g['effort']}"
     return "\n".join(
         [
-            f"Triplus 动态路由建议  |  类型: {plan['task_type']}  |  级别: {plan['tier']}  |  复杂度: {plan['complexity']}  |  纪律: {plan['engineering_discipline']}",
+            f"Triplus 动态路由建议  |  类型: {plan['task_type']}  |  级别: {plan['tier']}  |  复杂度: {plan['complexity']}  | 不确定性: {plan['uncertainty']}  |  纪律: {plan['engineering_discipline']}",
             "-" * 76,
             f"[Gemini]  {g['model']:<28} ({g_meta})  |  {g['reason']}",
             f"[Claude]  {c['model']:<28} (gate={c['gate']}, effort={c['effort']})  |  {c['reason']}",

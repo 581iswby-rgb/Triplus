@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .stats import normalize_usage
 from .config import DEFAULT_CONFIG, find_agy_binary, find_gemini_binary, load_config, resolve_telemetry_path
 from .gemini_cli import (
     ALLOWED_GEMINI_BACKENDS,
@@ -23,6 +24,7 @@ from .gemini_cli import (
     invoke_gemini_cli,
     resolve_gemini_cli_model,
 )
+from .context import lock_markdown_blocks, unlock_markdown_blocks
 from .routing import normalize_task_type
 from .security import (
     append_jsonl_locked,
@@ -147,8 +149,11 @@ def build_gemini_prompt(
     task_type: str,
     mode: str,
     max_chars: int = 64000,
+    locked_prefix: str | None = None,
 ) -> tuple[str, bool]:
     parts = [f"[TRIPLUS GEMINI TASK | TYPE: {task_type} | MODE: {mode}]"]
+    if locked_prefix:
+        parts.append(f"保持每个 {{{{{locked_prefix}NNN}}}} 占位符原样且恰好一次；不要编辑、重算或展开。")
     if mode == "plan":
         parts.append("只读无头限制：禁止修改任何文件，严禁调用任何终端/Shell 命令；请直接依据以下简报与上下文输出最终结果。")
     if task_type == "writing":
@@ -445,6 +450,8 @@ def run_opus_review(
                 "verdict": (review_obj or {}).get("verdict"),
                 "duration_seconds": result["duration_seconds"],
                 "conversation_id": result["conversation_id"],
+                "resumed": bool(conversation_id),
+                **({"usage": norm_usage} if (norm_usage := normalize_usage(result.get("usage"))) is not None else {}),
             },
             max_entries=int((loaded.get("telemetry") or {}).get("max_entries", 500)),
         )
@@ -463,6 +470,7 @@ def run_gemini_task(
     allow_yolo: bool = False,
     cli_model: str | None = None,
     context_text: str | None = None,
+    lock_blocks: bool = False,
     workdir: str | Path | None = None,
     conversation_id: str | None = None,
     timeout: int | None = None,
@@ -514,8 +522,26 @@ def run_gemini_task(
     eff_timeout = int(timeout if timeout is not None else gcfg.get("timeout_seconds", 180))
     cli_timeout = int(timeout if timeout is not None else fcfg.get("timeout_seconds", eff_timeout))
     max_chars = int(gcfg.get("max_prompt_chars", 64000))
+    blocks: dict[str, str] = {}
+    if lock_blocks:
+        if context_text is not None:
+            context_text, blocks = lock_markdown_blocks(context_text)
+        else:
+            prompt, blocks = lock_markdown_blocks(prompt)
+
+    def restore(result: dict[str, Any]) -> dict[str, Any]:
+        if blocks:
+            response, missing, duplicates = unlock_markdown_blocks(result.get("response") or "", blocks)
+            result["response"] = response
+            result["locked_blocks"] = dict(count=len(blocks), integrity_ok=not missing and not duplicates,
+                                            missing=missing, duplicates=duplicates)
+            if missing or duplicates:
+                result.setdefault("warnings", []).append("Markdown 锁定块缺失或重复，请检查 locked_blocks。")
+        return result
+
     full_prompt, was_truncated = build_gemini_prompt(
-        prompt, context_text, task_type=norm_task, mode=mode, max_chars=max_chars
+        prompt, context_text, task_type=norm_task, mode=mode, max_chars=max_chars,
+        locked_prefix=next(iter(blocks))[2:-5] if blocks else None
     )
 
     def _record_telemetry(payload: dict[str, Any]) -> None:
@@ -617,9 +643,11 @@ def run_gemini_task(
                 "ok": ok,
                 "duration_seconds": result["duration_seconds"],
                 "conversation_id": result["conversation_id"],
+                "resumed": bool(conversation_id),
+                **({"usage": norm_usage} if (norm_usage := normalize_usage(result.get("usage"))) is not None else {}),
             }
         )
-        return (0 if ok else 1), result
+        return (0 if ok else 1), restore(result)
 
     if backend == "gemini-cli":
         return _run_via_gemini_cli()
@@ -774,9 +802,11 @@ def run_gemini_task(
             "ok": ok,
             "duration_seconds": result["duration_seconds"],
             "conversation_id": result["conversation_id"],
+            "resumed": bool(conversation_id),
+            **({"usage": norm_usage} if (norm_usage := normalize_usage(result.get("usage"))) is not None else {}),
         }
     )
-    return (0 if ok else 1), result
+    return (0 if ok else 1), restore(result)
 
 
 run_claude_review = run_opus_review

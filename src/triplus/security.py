@@ -331,7 +331,9 @@ def redact_sensitive(obj: Any) -> Any:
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             kl = str(k).lower()
-            if any(sub in kl for sub in SENSITIVE_KEY_SUBSTRINGS):
+            token_count = (kl in {"input_tokens", "cached_tokens", "output_tokens", "thinking_tokens", "total_tokens"}
+                           and type(v) is int and v >= 0)
+            if any(sub in kl for sub in SENSITIVE_KEY_SUBSTRINGS) and not token_count:
                 continue
             cleaned[k] = redact_sensitive(v)
         return cleaned

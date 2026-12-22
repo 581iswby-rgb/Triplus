@@ -23,6 +23,7 @@ from typing import Any
 
 from .config import DEFAULT_CONFIG, find_codex_binary, load_config, resolve_telemetry_path
 from .routing import is_codex_downweighted
+from .stats import normalize_usage
 from .security import (
     append_jsonl_locked,
     is_reparse_point,
@@ -174,6 +175,7 @@ def parse_events(raw_stdout: str) -> dict[str, Any]:
     usage: dict[str, Any] | None = None
     errors: list[str] = []
     event_count = 0
+    turn_count = 0
 
     for line in raw_stdout.splitlines():
         line = line.strip()
@@ -187,8 +189,18 @@ def parse_events(raw_stdout: str) -> dict[str, Any]:
         etype = ev.get("type")
         if etype == "thread.started" and ev.get("thread_id"):
             thread_id = str(ev["thread_id"])
-        elif etype == "turn.completed" and isinstance(ev.get("usage"), dict):
-            usage = ev["usage"]
+        elif etype == "turn.completed":
+            turn_count += 1
+            if isinstance(ev.get("usage"), dict):
+                if usage is None:
+                    usage = dict(ev["usage"])
+                else:
+                    for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens"):
+                        value = ev["usage"].get(key)
+                        if isinstance(value, int) and not isinstance(value, bool):
+                            cur = usage.get(key)
+                            base = cur if (isinstance(cur, int) and not isinstance(cur, bool)) else 0
+                            usage[key] = base + value
         elif etype in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or json.dumps(ev, ensure_ascii=False)
             errors.append(str(msg))
@@ -198,6 +210,7 @@ def parse_events(raw_stdout: str) -> dict[str, Any]:
         "usage": usage,
         "errors": errors,
         "event_count": event_count,
+        "turn_count": turn_count,
     }
 
 
@@ -434,6 +447,9 @@ def run_codex_task(
                 "ok": ok,
                 "duration_seconds": duration,
                 "thread_id": result["thread_id"],
+                "mode": result["mode"],
+                "turns": ev_info["turn_count"],
+                **({"usage": norm_usage} if (norm_usage := normalize_usage(ev_info["usage"])) is not None else {}),
                 "summary": f"+{len(changes['added'])} ~{len(changes['modified'])} -{len(changes['deleted'])}",
             },
             max_entries=max_entries,

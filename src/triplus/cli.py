@@ -14,13 +14,23 @@ from typing import Any
 
 from . import __version__
 from .codex import run_codex_task
-from .config import default_config_path, find_gemini_binary, load_config, windows_powershell_path, write_default_config
+from .config import (
+    default_config_path,
+    default_telemetry_path,
+    find_gemini_binary,
+    load_config,
+    resolve_telemetry_path,
+    windows_powershell_path,
+    write_default_config,
+)
+from .context import build_compact_context
 from .doctor import format_doctor, run_doctor
 from .gemini_cli import ALLOWED_GEMINI_BACKENDS
 from .opus import ALLOWED_GEMINI_MODES, ALLOWED_STAGES, run_gemini_task, run_opus_review
 from .quota import collect_snapshot, format_summary, render_html
-from .routing import CANONICAL_TASK_TYPES, evaluate_route, format_route
+from .routing import CANONICAL_TASK_TYPES, CANONICAL_UNCERTAINTIES, evaluate_route, format_route
 from .security import windows_subprocess_kwargs
+from .stats import format_stats, load_runs, summarize_runs
 from .web import serve_dashboard
 
 
@@ -147,6 +157,18 @@ def _sync_gemini_cli_skill(skill_dir: Path, *, remove: bool = False) -> tuple[Pa
     return target, "copied"
 
 
+def _cmd_stats(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    path = Path(args.runs_file).expanduser() if args.runs_file else (resolve_telemetry_path(cfg) or default_telemetry_path())
+    try:
+        summary = summarize_runs(load_runs(path, days=args.days, limit=args.limit))
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps(summary, ensure_ascii=False, indent=2) if args.json else format_stats(summary))
+    return 0
+
+
 def _cmd_quota(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     runs_override = Path(args.runs_file) if args.runs_file else None
@@ -175,6 +197,18 @@ def _cmd_quota(args: argparse.Namespace) -> int:
     return 0 if (snap["antigravity"]["ok"] or snap["codex"]["ok"]) else 1
 
 
+def _compact_context(args: argparse.Namespace) -> str:
+    if not (args.diff or args.files or args.staged):
+        return ""
+    if not args.workdir:
+        raise ValueError("--diff / --files / --staged 需要 --workdir")
+    text, meta = build_compact_context(workdir=args.workdir, include_diff=args.diff or args.staged,
+                                       staged_only=args.staged, files=args.files, max_chars=args.context_budget)
+    for warning in meta["warnings"]:
+        print(f"上下文: {warning}", file=sys.stderr)
+    return text
+
+
 def _cmd_opus(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.prompt_file:
@@ -188,6 +222,12 @@ def _cmd_opus(args: argparse.Namespace) -> int:
         return 2
 
     context_text = Path(args.context_file).read_text(encoding="utf-8") if args.context_file else None
+    try:
+        compact = _compact_context(args)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    context_text = "\n\n".join(part for part in (context_text, compact) if part) or None
     rc, result = run_opus_review(
         prompt=brief,
         stage=args.stage,
@@ -221,6 +261,13 @@ def _cmd_codex(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "必须提供 --prompt、--prompt-file 或 stdin 内容"}, ensure_ascii=False))
         return 2
 
+    try:
+        compact = _compact_context(args)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 2
+    if compact:
+        prompt_text += "\n\n=== 预打包上下文（直奔目标，勿全仓重搜） ===\n" + compact
     rc, result = run_codex_task(
         model=args.model,
         effort=args.effort,
@@ -268,6 +315,7 @@ def _cmd_gemini(args: argparse.Namespace) -> int:
         check_quota=True if args.check_quota else None,
         allow_yolo=args.allow_yolo,
         cli_model=args.cli_model,
+        lock_blocks=args.lock_blocks,
         context_text=context_text,
         workdir=args.workdir,
         conversation_id=args.conversation,
@@ -292,6 +340,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
             task_type=args.task_type,
             tier=args.tier,
             complexity=args.complexity,
+            uncertainty=args.uncertainty,
             quota_snapshot=snap,
             cfg=cfg,
             gemini_cli_available=bool(find_gemini_binary(cfg)),
@@ -462,6 +511,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", help="自定义配置文件路径（默认 ~/.config/triplus/config.json）")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    # stats
+    p_stats = sub.add_parser("stats", help="查看本地运行用量与返工统计")
+    p_stats.add_argument("--days", type=int)
+    p_stats.add_argument("--limit", type=int)
+    p_stats.add_argument("--runs-file")
+    p_stats.add_argument("--json", action="store_true")
+    p_stats.set_defaults(func=_cmd_stats)
+
     # quota
     p_q = sub.add_parser("quota", help="采集 Antigravity + Codex 实时剩余额度与同心圆环卡片")
     p_q.add_argument("--json", action="store_true")
@@ -496,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # gemini (all Antigravity Gemini models; defaults to 4 Neon, writing -> 4 Carbon)
     p_g = sub.add_parser("gemini", help="调用 Antigravity Gemini 全系列（默认 4 Neon，文字任务偏好 4 Carbon）")
+    p_g.add_argument("--lock-blocks", action="store_true")
     p_g.add_argument("--model", help="模型族或完整 ID（neon/carbon/helium/hydrogen/orchestrator-neon/orchestrator-carbon 或完整 ID）")
     p_g.add_argument("--effort", choices=["low", "medium", "high", "xhigh"])
     p_g.add_argument("--task-type", help=f"任务类型（{', '.join(CANONICAL_TASK_TYPES)} 等；writing 默认选 4 Carbon）")
@@ -517,6 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     # route (deterministic 3-family model + effort calculator)
     p_r = sub.add_parser("route", help="结合任务类型、等级、复杂度与实时额度计算三族推荐模型与思考强度")
     p_r.add_argument("--task-type", choices=CANONICAL_TASK_TYPES, default="general", help="任务类型（writing 默认选 4 Carbon，vision 默认选 gpt-6.1-terra）")
+    p_r.add_argument("--uncertainty", choices=CANONICAL_UNCERTAINTIES)
     p_r.add_argument("--tier", choices=["T1", "T2", "T3"], default="T2", help="任务等级")
     p_r.add_argument("--complexity", choices=["low", "medium", "high", "extreme"], help="思考复杂度（默认随 tier 映射）")
     p_r.add_argument("--no-quota", action="store_true", help="离线计算（不实时拉取双端额度）")
@@ -576,6 +635,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--with-gemini-cli", action="store_true", help="同时移除由 Triplus 管理的 ~/.gemini/skills/triplus")
     p_un.set_defaults(func=_cmd_uninstall)
 
+    for context_parser in (sub.choices["opus"], sub.choices["claude"], p_c):
+        context_parser.add_argument("--diff", action="store_true")
+        context_parser.add_argument("--staged", action="store_true")
+        context_parser.add_argument("--files", action="append", default=[])
+        context_parser.add_argument("--context-budget", type=int, default=24000)
     return parser
 
 

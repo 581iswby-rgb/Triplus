@@ -117,5 +117,13 @@
 | macOS 桌面小组件 / 浮窗 | `triplus hud` / `triplus hud --mode desktop\|floating\|normal` / `triplus hud --build` |
 | Windows WPF 浮窗与托盘 | `triplus hud`，环境检查用 `triplus doctor` |
 | 初始化/查看配置 | `triplus config init` / `triplus config show` |
+| 用量与返工统计 | `triplus stats [--days 7] [--limit 100] [--runs-file <path>] [--json]` |
 
 主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。浮窗使用 `triplus quota --json` 的额度桶和路由建议。刷新失败时先查摘要，勿将上次数据显示为最新额度。受限环境改用网页看板。Offline previews use synthetic data and cannot establish live routing or desktop behavior.
+
+## 7. 不确定性路由、紧凑上下文与长文锁块
+
+- **不确定性分层**：`triplus route --task-type <t> --tier <T1|T2|T3> --uncertainty low|medium|high`（默认 T1 `low` / T2 `medium` / T3 `high`）。常规 T2 评审优先 `claude-sonnet-5-5`，高不确定性/红线/T3 升级 `claude-opus-5-5`；规范已锁定的 T2 编码优先 `gpt-6.1-sol`，极简 T1 优先 `gpt-6-luna`。
+- **紧凑 Context Pack**：`triplus claude` / `opus` / `codex` 支持 `--files relpath:start-end`（可重复）、`--diff`、`--staged` 与 `--context-budget`（默认 `24000` 字符）；严格校验路径位于 `--workdir` 之内，截断或空 diff 时输出 stderr 提示。
+- **长文锁块**：`triplus gemini --lock-blocks` 自动锁定 Markdown 围栏代码块与管道表格为稳定占位符，调用 `agy` 或 `gemini-cli` 返回后逐字节还原并输出 `locked_blocks` 完整性报告（缺块或重复占位符时附告警）。
+- **用量与返工观测**：新运行会在 `runs.jsonl` 记录规范化 `usage`（`input_tokens` / `cached_tokens` / `output_tokens` / `thinking_tokens` / `total_tokens`）、Codex `mode`/`turns` 与 `resumed`；通过 `triplus stats` 汇总 token、缓存命中率、模型占比、Codex 返工率与 Claude verdict 分布（兼容旧日志）。
