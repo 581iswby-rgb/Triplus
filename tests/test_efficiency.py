@@ -37,7 +37,8 @@ class EfficiencyTests(unittest.TestCase):
 
     def test_context_ranges_budget_and_boundaries(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / 'repo'
+            base = Path(td).resolve()
+            root = base / 'repo'
             root.mkdir()
             (root / 'a').write_text('one\ntwo\nthree\n', encoding='utf-8')
             text, meta = build_compact_context(workdir=root, files=['a:2-3'])
@@ -48,7 +49,7 @@ class EfficiencyTests(unittest.TestCase):
             text, meta = build_compact_context(workdir=root, files=['a'], max_chars=20)
             self.assertLessEqual(len(text), 20)
             self.assertTrue(meta['truncated'])
-            outside = Path(td) / 'outside'
+            outside = base / 'outside'
             outside.write_text('secret', encoding='utf-8')
             for spec in ('../outside', str(outside)):
                 with self.assertRaises(ValueError):
@@ -62,9 +63,9 @@ class EfficiencyTests(unittest.TestCase):
 
     def test_git_diff(self):
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(td).resolve()
             def git(*args):
-                return subprocess.run(['git', '-C', td, *args], check=True, capture_output=True)
+                return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True)
             git('init')
             (root / 'a').write_text('old\n', encoding='utf-8')
             git('add', 'a')
@@ -115,9 +116,10 @@ class EfficiencyTests(unittest.TestCase):
         import contextlib
         import io
         with tempfile.TemporaryDirectory() as td:
-            (Path(td) / 'a').write_text('target line', encoding='utf-8')
+            work = Path(td).resolve()
+            (work / 'a').write_text('target line', encoding='utf-8')
             for command, worker in (('claude', 'run_opus_review'), ('codex', 'run_codex_task')):
-                args = [command, '--workdir', td, '--files', 'a', '--prompt', 'do task']
+                args = [command, '--workdir', str(work), '--files', 'a', '--prompt', 'do task']
                 if command == 'codex':
                     args += ['--model', 'gpt-6.1-sol']
                 parsed = cli.build_parser().parse_args(args)
