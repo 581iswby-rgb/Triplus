@@ -23,7 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path
+from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path, default_telemetry_path, resolve_quota_cache_path
+from .stats import load_runs, summarize_runs
 from .routing import rank_codex_models
 from .security import escape_html_text, redact_sensitive, terminate_process_tree as _terminate_process_tree, windows_subprocess_kwargs
 
@@ -598,6 +599,8 @@ def collect_snapshot(
     agy_bin: str | None = None,
     codex_bin: str | None = None,
     gemini_bin: str | None = None,
+    max_age_seconds: float | None = None,
+    cache_file: Path | None = None,
 ) -> dict[str, Any]:
     loaded = cfg if cfg is not None else load_config()
     qcfg = loaded.get("quota") or {}
@@ -610,12 +613,31 @@ def collect_snapshot(
     low_model = str(ecfg.get("low_difficulty_model", "gpt-6.1-sol"))
     allowed_models = list((ecfg.get("allowed_models") or {high_model: [], low_model: []}).keys())
 
+    t_path = runs_file if runs_file is not None else resolve_telemetry_path(loaded)
+    stats_runs_path = runs_file if runs_file is not None else (resolve_telemetry_path(loaded) or default_telemetry_path())
+    now = dt.datetime.now(dt.timezone.utc)
+    cache_allowed = cache_file is not None or (agy_bin is None and codex_bin is None)
+    cpath = resolve_quota_cache_path(loaded, cache_file) if cache_allowed else None
+    if max_age_seconds is not None and max_age_seconds > 0 and cpath is not None:
+        try:
+            cached = json.loads(cpath.read_text(encoding="utf-8")) if cpath.is_file() else None
+            if isinstance(cached, dict) and (cached.get("antigravity", {}).get("ok") or cached.get("codex", {}).get("ok")):
+                ts = _parse_iso_utc(cached.get("collected_at_utc"))
+                routing = cached.get("routing") or {}
+                if (ts is not None and -5 <= (now - ts).total_seconds() <= max_age_seconds
+                        and routing.get("warn_threshold_pct") == warn
+                        and routing.get("critical_threshold_pct") == crit):
+                    cached["recent_runs"] = read_recent_runs(t_path)
+                    cached["stats_summary"] = summarize_runs(load_runs(stats_runs_path, limit=100))
+                    cached["from_cache"] = True
+                    return redact_sensitive(cached)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
     resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
     resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
     resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
-    t_path = runs_file if runs_file is not None else resolve_telemetry_path(loaded)
 
-    now = dt.datetime.now(dt.timezone.utc)
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_ag = pool.submit(fetch_antigravity_quota, now, agy_bin=resolved_agy, timeout=to)
         fut_cx = pool.submit(
@@ -661,12 +683,31 @@ def collect_snapshot(
         "codex": codex,
         "routing": routing,
         "recent_runs": recent_runs,
+        "stats_summary": summarize_runs(load_runs(stats_runs_path, limit=100)),
+        "from_cache": False,
         "bucket_disclosure": (
             "两端接口均按额度桶计量：Antigravity Gemini 桶覆盖 4 Neon / 4 Carbon / Helium / 4 Hydrogen / Orchestrator，"
             "Claude/GPT 桶覆盖 Opus 5.5 / Sonnet 5.5，Codex 共享池覆盖全部 Codex 模型（6.2 系列权重已调低）。"
         ),
     }
     cleaned = redact_sensitive(snap)
+    if (ag.get("ok") or codex.get("ok")) and cpath is not None:
+        tmp: str | None = None
+        try:
+            cpath.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".quota-cache-", suffix=".json", dir=cpath.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.chmod(tmp, 0o600)
+                json.dump(cleaned, fh, ensure_ascii=False)
+            os.replace(tmp, cpath)
+        except OSError:
+            pass
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     if sys.platform == "darwin" and (ag.get("ok") or codex.get("ok")):
         _write_widget_snapshot(cleaned)
     return cleaned
@@ -767,6 +808,25 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
         if live_api_url
         else ""
     )
+
+    stats_js = """
+      let statsCard = '';
+      if (SNAP.stats_summary && typeof SNAP.stats_summary === 'object') {
+        const s = SNAP.stats_summary;
+        const rw = s.rework || {};
+        const verdicts = rw.claude_verdicts || {};
+        const tokens = s.tokens || {};
+        const tokenLine = tokens.runs_with_usage > 0
+          ? `Token 总计 ${esc(tokens.total_tokens)} · 输入 ${esc(tokens.input_tokens)} · 输出 ${esc(tokens.output_tokens)} · 缓存命中 ${esc(tokens.cache_hit_pct == null ? '—' : tokens.cache_hit_pct + '%')}`
+          : '尚无 token 字段（新运行自动采集）';
+        statsCard = `<section class="rounded-lg border border-[var(--card-border)] p-3 space-y-1 text-xs text-[var(--muted-foreground)]">
+          <h2 class="text-sm font-semibold text-[var(--foreground)]">运行与效率统计（最近 100 次）</h2>
+          <div>总计 ${esc(s.total_runs)} 次 · 成功率 ${esc(s.success_rate_pct)}%</div>
+          <div>Codex 返工 ${esc(rw.codex_resume_runs)}/${esc(rw.codex_runs)} (${esc(rw.codex_rework_rate_pct)}%) · Claude approved ${esc(verdicts.approved)} / revise ${esc(verdicts.revise)} / block ${esc(verdicts.block)}</div>
+          <div>${tokenLine}</div>
+        </section>`;
+      }
+""" if is_standalone else "      const statsCard = '';"
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -956,6 +1016,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
         ? `<button id="btn-refresh" class="px-2 py-0.5 rounded text-xs border border-[var(--border)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]">${{refreshing ? '刷新中…' : '刷新'}}</button>`
         : '';
 
+      {stats_js}
       document.getElementById('app').innerHTML = `
         <div class="flex items-center justify-between gap-2 pb-2 border-b border-[var(--card-border)]">
           <div class="text-sm font-semibold">Triplus 剩余额度</div>
@@ -982,6 +1043,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
           <span>高难 ${{esc(highRec)}} · 低难 ${{esc(lowModel)}}${{credits > 0 ? ` · 券×${{esc(credits)}}` : ''}}</span>
           <span>${{esc(timeStr)}} · 按官方桶</span>
         </div>
+        ${{statsCard}}
       `;
 
       document.querySelectorAll('button[data-win]').forEach(btn => {{

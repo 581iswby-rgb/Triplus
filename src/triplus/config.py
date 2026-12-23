@@ -157,11 +157,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "gpt-6-sol": "low",
             "gpt-5.6-luna": "low",
         },
+        "default_verbosity": None,
+        "default_reasoning_summary": None,
         "default_sandbox": "workspace-write",
         "timeout_seconds": 600,
         "forbidden_paths": [],
     },
     "quota": {
+        "cache_ttl_seconds": 60,
         "warn_threshold_pct": 20.0,
         "critical_threshold_pct": 10.0,
         "timeout_seconds": 20,
@@ -204,6 +207,19 @@ def default_config_path() -> Path:
 
 def default_telemetry_path() -> Path:
     return state_dir() / "runs.jsonl"
+
+
+def default_quota_cache_path() -> Path:
+    return state_dir() / "quota-cache.json"
+
+
+def resolve_quota_cache_path(cfg: dict[str, Any] | None = None, override: Path | None = None) -> Path | None:
+    if override is not None:
+        return override
+    env = os.environ.get("TRIPLUS_QUOTA_CACHE_FILE")
+    if env is not None:
+        return Path(env).expanduser() if env.strip() else None
+    return default_quota_cache_path()
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

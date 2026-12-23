@@ -14,7 +14,7 @@ def normalize_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
         return None
     aliases = {
         'input_tokens': ('input_tokens', 'prompt_tokens', 'promptTokenCount', 'input'),
-        'cached_tokens': ('cached_tokens', 'cached_input_tokens', 'cachedContentTokenCount', 'cached'),
+        'cached_tokens': ('cached_tokens', 'cached_input_tokens', 'cachedContentTokenCount', 'cached', 'cache_read_tokens'),
         'output_tokens': ('output_tokens', 'completion_tokens', 'candidatesTokenCount', 'candidates'),
         'thinking_tokens': ('thinking_tokens', 'reasoning_output_tokens', 'thoughtsTokenCount', 'thoughts'),
         'total_tokens': ('total_tokens', 'totalTokenCount', 'total'),

@@ -179,6 +179,15 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
             }
         )
 
+    for c in checks:
+        c["status"] = "PASS" if c["ok"] else "FAIL"
+        if c["name"] == "gemini_cli" and gemini_bin is None:
+            c["status"] = "SKIP"
+            if not ((loaded.get("gemini") or {}).get("cli_fallback") or {}).get("enabled", True):
+                c["detail"] = "已关闭自动兜底且未安装独立 gemini CLI（可选）"
+        elif c["name"] in ("gemini_cli_skill", "macos_swift_toolchain") and not c["ok"]:
+            c["status"] = "SKIP"
+
     overall_ok = all(c["ok"] for c in checks if c["name"] not in ("macos_swift_toolchain", "gemini_cli", "gemini_cli_skill"))
     return {"version": __version__, "ok": overall_ok, "checks": checks}
 
@@ -186,6 +195,6 @@ def run_doctor(*, probe_quota: bool = True, cfg: dict[str, Any] | None = None) -
 def format_doctor(report: dict[str, Any]) -> str:
     lines = [f"Triplus Doctor v{report['version']}  |  状态: {'OK' if report['ok'] else 'DEGRADED'}", "-" * 68]
     for c in report["checks"]:
-        mark = "PASS" if c["ok"] else "FAIL"
+        mark = c.get("status") or ("PASS" if c["ok"] else "FAIL")
         lines.append(f"[{mark}] {c['name']:<26} {c['detail']}")
     return "\n".join(lines)

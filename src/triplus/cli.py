@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .codex import run_codex_task
+from .codex import ALLOWED_VERBOSITIES, ALLOWED_REASONING_SUMMARIES, run_codex_task
 from .config import (
     default_config_path,
     default_telemetry_path,
@@ -178,6 +178,7 @@ def _cmd_quota(args: argparse.Namespace) -> int:
         crit_threshold=args.crit_threshold,
         timeout=args.timeout,
         runs_file=runs_override,
+        max_age_seconds=args.max_age,
     )
     if args.html:
         doc = render_html(snap, mode=args.html_mode)
@@ -275,6 +276,9 @@ def _cmd_codex(args: argparse.Namespace) -> int:
         allow_danger_full_access=args.allow_danger_full_access,
         workdir=args.workdir,
         add_dirs=args.add_dir,
+        images=args.images,
+        verbosity=args.verbosity,
+        reasoning_summary=args.reasoning_summary,
         prompt=prompt_text,
         resume_thread_id=args.resume,
         ephemeral=args.ephemeral,
@@ -334,7 +338,7 @@ def _cmd_gemini(args: argparse.Namespace) -> int:
 
 def _cmd_route(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
-    snap = None if args.no_quota else collect_snapshot(cfg=cfg)
+    snap = None if args.no_quota else collect_snapshot(cfg=cfg, max_age_seconds=0.0 if args.fresh else float((cfg.get("quota") or {}).get("cache_ttl_seconds", 60)))
     try:
         plan = evaluate_route(
             task_type=args.task_type,
@@ -530,6 +534,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--crit-threshold", type=float)
     p_q.add_argument("--timeout", type=int)
     p_q.add_argument("--runs-file")
+    p_q.add_argument("--max-age", type=float, default=None, help="允许复用最近 N 秒内的本地额度缓存（默认实时采集并刷新缓存）")
     p_q.set_defaults(func=_cmd_quota)
 
     # opus / claude (Claude family review gate)
@@ -580,12 +585,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_r.add_argument("--complexity", choices=["low", "medium", "high", "extreme"], help="思考复杂度（默认随 tier 映射）")
     p_r.add_argument("--no-quota", action="store_true", help="离线计算（不实时拉取双端额度）")
     p_r.add_argument("--json", action="store_true")
+    p_r.add_argument("--fresh", action="store_true", help="跳过本地短效额度缓存，强制实时采集")
     p_r.set_defaults(func=_cmd_route)
 
     # codex
     p_c = sub.add_parser("codex", help="按白名单与安全沙箱派发/返工 Codex 执行任务")
     p_c.add_argument("--model", required=True)
     p_c.add_argument("--effort")
+    p_c.add_argument("-i", "--image", action="append", dest="images")
+    p_c.add_argument("--verbosity", choices=list(ALLOWED_VERBOSITIES))
+    p_c.add_argument("--reasoning-summary", choices=list(ALLOWED_REASONING_SUMMARIES))
     p_c.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"])
     p_c.add_argument("--allow-danger-full-access", action="store_true")
     p_c.add_argument("--workdir", required=True)

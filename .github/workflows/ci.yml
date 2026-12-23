@@ -96,30 +96,6 @@ jobs:
           python -m pip install --no-deps -e .
           triplus --version
 
-  test-macos:
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        python-version: ["3.10", "3.13"]
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Compile check
-        run: python -m compileall -q src tests
-      - name: Run offline unit & security test suite
-        env:
-          PYTHONPATH: src
-        run: python -W error::ResourceWarning -m unittest discover -s tests -v
-      - name: Verify editable package install & CLI entrypoint
-        run: |
-          python -m pip install --no-deps -e .
-          triplus --version
-
   windows-hud-offscreen-smoke:
     runs-on: windows-latest
     timeout-minutes: 5
@@ -172,9 +148,9 @@ jobs:
           path: previews/*.png
           if-no-files-found: error
 
-  build-macos-hud:
+  macos-build-and-test:
     runs-on: macos-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Build self-contained TriplusHUD.app
@@ -185,8 +161,6 @@ jobs:
           test -f dist/TriplusHUD.app/Contents/Resources/pylib/triplus/__main__.py
           widget=dist/TriplusHUD.app/Contents/PlugIns/TriplusWidgetExtension.appex/Contents
           test -x "$widget/MacOS/TriplusWidgetExtension"
-          PYTHONPATH=src TRIPLUS_WIDGET_BINARY="$widget/MacOS/TriplusWidgetExtension" \
-            python3 -m unittest discover -s tests -p test_widget.py -k test_widget_entry_points
           test -f "$widget/Info.plist"
           plutil -lint "$widget/Info.plist"
           test "$(plutil -extract NSExtension.NSExtensionPointIdentifier raw "$widget/Info.plist")" = com.apple.widgetkit-extension
@@ -202,3 +176,31 @@ jobs:
             sips -g pixelWidth -g pixelHeight "$png" | grep -q "pixelWidth: $width"
             sips -g pixelHeight "$png" | grep -q "pixelHeight: 328"
           done
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+      - name: Compile check (Python 3.10)
+        run: python -m compileall -q src tests
+      - name: Run offline unit & security test suite (Python 3.10)
+        env:
+          PYTHONPATH: src
+          TRIPLUS_WIDGET_BINARY: dist/TriplusHUD.app/Contents/PlugIns/TriplusWidgetExtension.appex/Contents/MacOS/TriplusWidgetExtension
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: Verify editable package install & CLI entrypoint (Python 3.10)
+        run: |
+          python -m pip install --no-deps -e .
+          triplus --version
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Compile check (Python 3.13)
+        run: python -m compileall -q src tests
+      - name: Run offline unit & security test suite (Python 3.13)
+        env:
+          PYTHONPATH: src
+          TRIPLUS_WIDGET_BINARY: dist/TriplusHUD.app/Contents/PlugIns/TriplusWidgetExtension.appex/Contents/MacOS/TriplusWidgetExtension
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: Verify editable package install & CLI entrypoint (Python 3.13)
+        run: |
+          python -m pip install --no-deps -e .
+          triplus --version

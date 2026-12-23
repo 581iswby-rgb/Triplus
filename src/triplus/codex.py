@@ -34,6 +34,9 @@ from .security import (
     windows_subprocess_kwargs,
 )
 
+ALLOWED_VERBOSITIES = ("low", "medium", "high")
+ALLOWED_REASONING_SUMMARIES = ("auto", "concise", "detailed", "none")
+
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".tox"}
 SKIP_FILES = {".DS_Store"}
 MAX_SNAPSHOT_FILES = 30000
@@ -220,6 +223,9 @@ def run_codex_task(
     workdir: str | Path,
     prompt: str,
     effort: str | None = None,
+    images: list[str | Path] | None = None,
+    verbosity: str | None = None,
+    reasoning_summary: str | None = None,
     sandbox: str | None = None,
     allow_danger_full_access: bool = False,
     add_dirs: list[str | Path] | None = None,
@@ -252,6 +258,13 @@ def run_codex_task(
             "error": f"无效的 effort '{chosen_effort}'（{model} 支持: {sorted(allowed_models[model])}）",
         }
 
+    chosen_verbosity = verbosity if verbosity is not None else ecfg.get("default_verbosity")
+    chosen_summary = reasoning_summary if reasoning_summary is not None else ecfg.get("default_reasoning_summary")
+    for label, value, allowed in (("verbosity", chosen_verbosity, ALLOWED_VERBOSITIES),
+                                   ("reasoning-summary", chosen_summary, ALLOWED_REASONING_SUMMARIES)):
+        if value is not None and value not in allowed:
+            return 2, {"ok": False, "error": f"无效的 {label} '{value}'"}
+
     # 2. Sandbox check
     chosen_sandbox = sandbox or str(ecfg.get("default_sandbox", "workspace-write"))
     if chosen_sandbox not in ("read-only", "workspace-write", "danger-full-access"):
@@ -274,6 +287,25 @@ def run_codex_task(
             resolved_add_dirs.append(validate_workdir_path(extra, extra_forbidden=extra_forbidden))
         except ValueError as exc:
             return 2, {"ok": False, "error": f"--add-dir 校验失败: {exc}"}
+
+    resolved_images: list[Path] = []
+    for raw_img in images or []:
+        try:
+            img_candidate = Path(raw_img).expanduser()
+            if not img_candidate.is_absolute():
+                in_wd = resolved_wd / img_candidate
+                img_candidate = in_wd if in_wd.exists() else (Path.cwd() / img_candidate)
+            validate_workdir_path(img_candidate.parent, extra_forbidden=extra_forbidden)
+            if (not img_candidate.exists() or img_candidate.is_dir()
+                    or (os.name == "nt" and is_reparse_point(img_candidate))):
+                raise ValueError(f"不是可读取的普通文件: {img_candidate}")
+            resolved_img = img_candidate.resolve()
+            validate_workdir_path(resolved_img.parent, extra_forbidden=extra_forbidden)
+            if not resolved_img.is_file():
+                raise ValueError(f"不是普通文件: {resolved_img}")
+            resolved_images.append(resolved_img)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return 2, {"ok": False, "error": f"--image 校验失败: {exc}"}
 
     # 4. Validate resume thread_id
     if resume_thread_id is not None:
@@ -310,8 +342,8 @@ def run_codex_task(
                 "resume",
                 "-m",
                 model,
-                "-c",
-                f'model_reasoning_effort="{chosen_effort}"',
+                "--effort",
+                chosen_effort,
                 "-c",
                 f'sandbox_mode="{chosen_sandbox}"',
                 "--skip-git-repo-check",
@@ -321,15 +353,14 @@ def run_codex_task(
             ]
             if ephemeral:
                 cmd.append("--ephemeral")
-            cmd.extend(["--", resume_thread_id, "-"])
         else:
             cmd = [
                 resolved_codex,
                 "exec",
                 "-m",
                 model,
-                "-c",
-                f'model_reasoning_effort="{chosen_effort}"',
+                "--effort",
+                chosen_effort,
                 "-s",
                 chosen_sandbox,
                 "-C",
@@ -343,7 +374,14 @@ def run_codex_task(
                 cmd.extend(["--add-dir", str(extra_dir)])
             if ephemeral:
                 cmd.append("--ephemeral")
-            cmd.append("-")
+
+        if chosen_verbosity is not None:
+            cmd.extend(["--verbosity", chosen_verbosity])
+        if chosen_summary is not None:
+            cmd.extend(["--reasoning-summary", chosen_summary])
+        for img_p in resolved_images:
+            cmd.extend(["-i", str(img_p)])
+        cmd.extend(["--", resume_thread_id, "-"] if resume_thread_id else ["-"])
 
         if is_windows_batch_file(resolved_codex):
             direct = resolve_windows_batch_to_node(Path(resolved_codex))

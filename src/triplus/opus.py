@@ -35,6 +35,8 @@ from .security import (
     windows_subprocess_kwargs,
 )
 
+WINDOWS_CMDLINE_MAX = 32000
+
 ALLOWED_STAGES = ("kickoff", "drift", "final")
 ALLOWED_GEMINI_MODES = ("plan", "accept-edits", "auto")
 
@@ -287,6 +289,7 @@ def invoke_agy(
         prefix = direct
 
     started = time.monotonic()
+    win_cmdline_clamped = False
     schema_file: Path | None = None
     try:
         cmd = [*prefix, "--model", model_id, "--mode", mode, "--output-format", "json", "--print-timeout", f"{timeout_seconds}s"]
@@ -303,6 +306,15 @@ def invoke_agy(
         if conversation_id:
             cmd.extend(["--conversation", conversation_id])
         cmd.append(f"--print={full_prompt}")
+        if os.name == "nt":
+            while len(subprocess.list2cmdline(cmd)) > WINDOWS_CMDLINE_MAX and len(full_prompt) > 1000:
+                excess = len(subprocess.list2cmdline(cmd)) - WINDOWS_CMDLINE_MAX
+                new_budget = max(1000, len(full_prompt) - max(excess, 512))
+                full_prompt, _ = _truncate_prompt(full_prompt, new_budget)
+                cmd[-1] = f"--print={full_prompt}"
+                win_cmdline_clamped = True
+            if win_cmdline_clamped:
+                was_truncated = True
 
         proc = subprocess.run(
             cmd,
@@ -345,6 +357,8 @@ def invoke_agy(
             parsed_outer = None
 
     warnings = [f"输入上下文超过 {max_chars} 字符上限已自动截断，请检查关键证据是否完整。"] if was_truncated else []
+    if win_cmdline_clamped:
+        warnings.append("Windows 命令行总长接近 32KB 上限，已自动收紧 agy 单次输入以防 WinError 206。")
     return 0, {
         "exit_code": proc.returncode,
         "parsed_outer": parsed_outer,
@@ -662,11 +676,19 @@ def run_gemini_task(
     if backend == "auto" and use_check_quota and fb_enabled and resolved_gemini:
         from .quota import _min_pct, fetch_antigravity_quota
 
-        ag_snap = fetch_antigravity_quota(
-            dt.datetime.now(dt.timezone.utc),
-            agy_bin=resolved_agy,
-            timeout=int(qcfg.get("timeout_seconds", 20)),
-        )
+        if agy_bin is None:
+            from .quota import collect_snapshot
+
+            ag_snap = collect_snapshot(
+                cfg=loaded, gemini_bin=gemini_bin,
+                max_age_seconds=float(qcfg.get("cache_ttl_seconds", 60)),
+            )["antigravity"]
+        else:
+            ag_snap = fetch_antigravity_quota(
+                dt.datetime.now(dt.timezone.utc),
+                agy_bin=resolved_agy,
+                timeout=int(qcfg.get("timeout_seconds", 20)),
+            )
         ag_ok = bool(ag_snap.get("ok"))
         gem_pct = (
             _min_pct((ag_snap.get("gemini") or {}).get("five_hour"), (ag_snap.get("gemini") or {}).get("weekly"))
