@@ -1,7 +1,7 @@
 {
   "name": "triplus",
   "displayName": "Triplus",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Three-family AI orchestration across all available Gemini (4 Neon default, 4 Carbon for writing), Claude (Opus/Sonnet 5.5), and Codex models (6.2 series downweighted) with dynamic effort routing and real-time concentric-ring quota dashboards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -1,18 +1,25 @@
 # 变更记录 / Changelog
 
-## 2026-12-22 · 额度缓存、视觉传图与跨平台稳健性升级
+## [1.2.0] - 2026-12-24
 
-- `triplus route` 与 `triplus gemini --check-quota` 默认复用 60 秒本地 `0600` 额度快照缓存（支持 `route --fresh` 强制刷新、`quota --max-age` 按需读缓存）。
-- `triplus codex` 新增 `-i/--image` 多图输入（路径与符号链接越界校验，打通 `gpt-6.1-terra` 视觉链路）、`--verbosity` 与 `--reasoning-summary`，执行与续跑统一切换至原生 `--effort`。
-- Windows 下 `agy --print` 按转义后实际命令行长度（`<=32000`）自动收紧输入防止 `WinError 206`；`stats` 新增采集 `agy` `cache_read_tokens`。
-- `triplus doctor` 对未启用的可选组件显示 `[SKIP]`；`triplus dashboard` 网页看板新增最近 100 次运行与效率统计卡片；GitHub Actions macOS 构建与 Python 3.10/3.13 测试合并为单 runner 作业。
+### 效率、路由与上下文控制 / Efficiency & Context Controls
+- **不确定性分层路由（`triplus route --uncertainty low|medium|high`）**：额度健康时常规 T2 评审默认分流至 `Claude Sonnet 5.5`（`Opus 5.5` 保留给 T3 与高不确定性门禁），规范已锁定的 T2 编码优先 `gpt-6.1-sol`，极简 T1 启用 `gpt-6-luna`。
+- **紧凑 Context Pack（`--files path:start-end` / `--diff` / `--staged` / `--context-budget`）**：支持为 `triplus claude` / `codex` 预打包目标代码片段与 Git 变更，严格校验 `--workdir` 与符号链接边界。
+- **长文无损锁块（`triplus gemini --lock-blocks`）**：调用 Gemini 润色文档前将围栏代码块与管道表格替换为稳定占位符，返回后逐字节还原并输出完整性校验。
+- **60 秒额度快照缓存**：`triplus route` 与 `triplus gemini --check-quota` 默认复用本地 `0600` 快照缓存（延迟由 ~5s 降至 `<10ms`；支持 `route --fresh` 强刷、`quota --max-age` 按需读缓存）。
+- **视觉传图与 Codex 原生参数**：`triplus codex` 新增 `-i/--image` 多图输入（打通 `gpt-6.1-terra` 视觉任务）、`--verbosity` 与 `--reasoning-summary`，`exec` 与 `resume` 统一切换至原生 `--effort`。
 
-## 未发布（Windows Preview）/ Unreleased (Windows Preview)
+### 可观测性与跨平台稳健性 / Observability & Cross-Platform Reliability
+- **本地用量与返工统计（`triplus stats`）**：`runs.jsonl` 规范化采集三端 token 用量（含 `agy` `cache_read_tokens`）、Codex 轮次/续跑模式与 Claude 评审结论；支持 `triplus stats [--days N] [--limit N] [--json]` 与 `triplus dashboard` 网页看板统计卡片。
+- **Gemini CLI 备用通道**：支持在 Antigravity Gemini 额度告警或不可用时按策略切换本机 `gemini` CLI，支持 `triplus install --with-gemini-cli`。
+- **Windows 32KB 命令行保护与诊断降噪**：Windows 下 `agy --print` 按 `subprocess.list2cmdline` 转义后真实长度自动收紧输入以防 `WinError 206`；`triplus doctor` 对未启用的可选组件显示 `[SKIP]`；GitHub Actions macOS 构建与 Python 3.10/3.13 测试合并为单 runner 作业。
 
-当前状态：**macOS 已验证 / Windows CI 已配置、待首次运行 / Windows 11 & 10 实体桌面未实测**。主要目标 Windows 11，兼容 Windows 10（主流支持已于 2025-10 结束，未实测）。
+## [1.1.1] - 2026-12-19
 
-Status: **macOS verified / Windows CI configured (pending first run) / physical Windows 11 & 10 desktop unverified**. Windows 11 is the primary target; Windows 10 compatibility is untested.
+- **三族全模型 v2 路由与 Ponytail 精简重构**：纳入 Gemini（偏好 `4 Neon`、写作偏好 `4 Carbon`）、Claude（`Opus 5.5` / `Sonnet 5.5`）与 Codex 全可见模型（显式降权 `gpt-6.2-*`）。
+- **原生 macOS WidgetKit 系统桌面小组件与五色主题**：新增 `TriplusWidgetExtension.appex`（`systemSmall` / `systemMedium` 双尺寸）及雾蓝、松青、石墨、暮紫、三色 5 套深浅自适应色板；修复 `344×164 pt` 中号小组件紧凑排版截断。
+- **Windows WPF 浮窗五色同步与实机桌面验证**：Windows `TriplusHUD.ps1` 同步支持 5 套配色主题与持久化；已在 Windows 11 ARM64 桌面环境完成安装/卸载、拖拽、置顶、系统托盘、100%/125% DPI、重启位置恢复及无 CLI 降级实测（Windows x64 实机、多屏跨 DPI 迁移及在线 CLI 实采尚未实测）。
 
-- **P0（Core & Installer）** — Windows 动态环境变量路径黑名单、BatBadBut `.cmd`/`.bat` 防护、`taskkill /T /F` 进程树清理、用户级 `install.ps1` / `uninstall.ps1` 及显式主目录/卷根边界修正。
-- **P1（Windows WPF HUD Preview）** — 新增原生 WPF 低饱和度三阶蓝同心圆环浮窗、系统托盘（`NotifyIcon`）、深浅主题跟随、25 秒超时强杀、`cli.py` 透传绝对路径 Python 与受限语言模式早期退出提示，以及 `quota --json` 契约校验。
-- **验证 / Verification** — 本机 macOS 38 项离线单测（`-W error::ResourceWarning`）零警告通过；Windows Server CI 工作流已配置双版本 PowerShell 解析、`PYTHONUTF8=0` 中文编码与四张离屏 PNG 检查，**待首次 push 运行后核验**。详见 [Windows 验证范围 / Windows Verification Scope](README.md#windows-验证范围--windows-verification-scope)。
+## [1.0.0] - 2026-12-15
+
+- 初始公开版本：Antigravity Plugin + Skill、零外部依赖 Python CLI、并行实时额度采集、原生 macOS `TriplusHUD.app` 浮窗、Windows WPF 浮窗（Preview）、本机回环 Web 看板及跨平台安全基线（工作目录黑名单、BatBadBut 批处理防护、XSS 转义与进程树清理）。

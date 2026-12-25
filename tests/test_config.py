@@ -57,6 +57,20 @@ class ConfigTests(unittest.TestCase):
             write_default_config(cfg_file, overwrite=True)
             self.assertEqual(load_config(cfg_file)["quota"]["warn_threshold_pct"], 20.0)
 
+    def test_version_aligned_across_manifests(self) -> None:
+        import re
+        import triplus
+        root = Path(__file__).resolve().parents[1]
+        plugin_ver = json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"]
+        pyproject_txt = (root / "pyproject.toml").read_text(encoding="utf-8")
+        m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_txt, re.M)
+        self.assertIsNotNone(m_py)
+        hud_sh = (root / "macos/TriplusHUD/build_hud.sh").read_text(encoding="utf-8")
+        short_vers = re.findall(r"<key>CFBundleShortVersionString</key>\s*<string>([^<]+)</string>", hud_sh)
+        self.assertEqual(triplus.__version__, plugin_ver)
+        self.assertEqual(triplus.__version__, m_py[1])
+        self.assertEqual(short_vers, [triplus.__version__, triplus.__version__])
+
 
 if __name__ == "__main__":
     unittest.main()

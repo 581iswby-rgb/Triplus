@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path, default_telemetry_path, resolve_quota_cache_path
 from .stats import load_runs, summarize_runs
 from .routing import rank_codex_models
@@ -264,7 +265,7 @@ def fetch_codex_quota(
                 "id": 1,
                 "method": "initialize",
                 "params": {
-                    "clientInfo": {"name": "triplus", "version": "1.0.0"},
+                    "clientInfo": {"name": "triplus", "version": __version__},
                     "capabilities": {"experimentalApi": True},
                 },
             }
