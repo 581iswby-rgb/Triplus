@@ -1,5 +1,11 @@
 # 变更记录 / Changelog
 
+## Unreleased
+
+- 新增 `triplus app` 本地工作台（macOS `TriplusHUD.app` 原生 `WKWebView` 主窗口 + 菜单栏/右键「打开 Triplus 工作台…」、Windows 托盘入口与跨平台浏览器模式）、`triplus auth` 系统凭据管理（macOS Keychain / Windows DPAPI）和 `triplus models` 全量模型目录，支持 Enterprise 系列、隐藏模型（`gpt-reserve` / `codex-auto-review`）和本地 OpenAI 兼容接口。
+- 接入 Gemini、Anthropic 和 OpenAI 直连 API，支持审核结果校验、Markdown 锁块、图片输入与滚动 Token 预算。Codex API 仅返回文本，本地工具仍由 CLI 执行。
+- 工作台与看板共享回环服务。工作台写请求校验 Host、Origin 和会话令牌，配置仅开放指定字段。
+
 ## [1.2.0] - 2026-12-24
 
 ### 效率、路由与上下文控制 / Efficiency & Context Controls

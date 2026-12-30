@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -31,7 +32,10 @@ from .quota import collect_snapshot, format_summary, render_html
 from .routing import CANONICAL_TASK_TYPES, CANONICAL_UNCERTAINTIES, evaluate_route, format_route
 from .security import windows_subprocess_kwargs
 from .stats import format_stats, load_runs, summarize_runs
-from .web import serve_dashboard
+from .catalog import SOURCES, discover_catalog, format_catalog
+from .providers import test_provider_connection
+from .secrets import KNOWN_PROVIDERS, delete_api_key, list_provider_statuses, set_api_key
+from .web import serve_app, serve_dashboard
 
 
 def _repo_root() -> Path:
@@ -232,6 +236,7 @@ def _cmd_opus(args: argparse.Namespace) -> int:
     rc, result = run_opus_review(
         prompt=brief,
         stage=args.stage,
+        backend=args.backend,
         effort=args.effort,
         model=getattr(args, "model", None),
         context_text=context_text,
@@ -273,6 +278,8 @@ def _cmd_codex(args: argparse.Namespace) -> int:
         model=args.model,
         effort=args.effort,
         sandbox=args.sandbox,
+        backend=args.backend,
+        oss_provider=args.oss,
         allow_danger_full_access=args.allow_danger_full_access,
         workdir=args.workdir,
         add_dirs=args.add_dir,
@@ -509,11 +516,95 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _find_macos_hud_app() -> Path | None:
+    root = _repo_root()
+    candidates = [
+        Path(os.environ["TRIPLUS_HUD_APP"]).expanduser() if os.environ.get("TRIPLUS_HUD_APP") else None,
+        root / "dist" / "TriplusHUD.app",
+        root.parent / "TriplusHUD.app",
+        Path.home() / "Applications" / "TriplusHUD.app",
+        Path("/Applications/TriplusHUD.app"),
+    ]
+    for c in candidates:
+        if c and c.is_dir():
+            return c
+    return None
+
+
+def _cmd_app(args):
+    if (
+        sys.platform == "darwin"
+        and not (args.browser or args.headless or args.print_url or args.no_open or args.config)
+        and args.port == 8765
+    ):
+        hud_app = _find_macos_hud_app()
+        if hud_app is not None:
+            subprocess.run(["open", "-n", str(hud_app), "--args", "--open-app"], check=False)
+            print(f"已在原生窗口打开 Triplus Studio: {hud_app}（传 --browser 可改用浏览器打开）")
+            return 0
+    return serve_app(port=args.port, open_browser=not (args.no_open or args.headless)
+                     and (args.browser or not args.print_url), print_url=args.print_url, config_path=args.config)
+
+
+def _cmd_models(args):
+    cfg = load_config(args.config)
+    hidden = not args.no_hidden and cfg["executor"].get("include_hidden_models", True)
+    catalog = discover_catalog(cfg=cfg, refresh=args.refresh, include_hidden=hidden,
+                               source_filter=args.source)
+    if args.json:
+        print(json.dumps(catalog, ensure_ascii=False, indent=2))
+    else:
+        print(format_catalog(catalog, source_filter=args.source, include_hidden=hidden))
+    return 0
+
+
+def _cmd_auth(args):
+    cfg = load_config(args.config)
+    try:
+        if args.action == "test":
+            result = test_provider_connection(args.provider, cfg=cfg)
+        else:
+            if args.action == "set":
+                key = sys.stdin.read() if args.stdin else getpass.getpass("API key: ")
+                set_api_key(args.provider, key)
+            elif args.action == "delete":
+                delete_api_key(args.provider)
+            statuses = list_provider_statuses(cfg)
+            result = statuses[args.provider] if args.provider else statuses
+    except (ValueError, OSError, EOFError, subprocess.SubprocessError):
+        print(json.dumps({"ok": False, "error": "无法读写凭据，请检查输入和系统凭据存储"}, ensure_ascii=False))
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return int(result.get("ok") is False)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="triplus", description="Triplus 三方分层协同与实时额度平台 CLI")
     parser.add_argument("--version", action="version", version=f"triplus {__version__}")
     parser.add_argument("--config", help="自定义配置文件路径（默认 ~/.config/triplus/config.json）")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    app = sub.add_parser("app", help="启动本地 Triplus Studio")
+    app.add_argument("--port", type=int, default=8765)
+    for flag in ("no-open", "browser", "headless", "print-url"):
+        app.add_argument("--" + flag, action="store_true")
+    app.set_defaults(func=_cmd_app)
+
+    models = sub.add_parser("models", help="发现 CLI 与 API 模型")
+    models.add_argument("--source", choices=("all", *SOURCES), default="all")
+    for flag in ("refresh", "no-hidden", "json"):
+        models.add_argument("--" + flag, action="store_true")
+    models.set_defaults(func=_cmd_models)
+
+    auth = sub.add_parser("auth", help="管理系统凭据与测试 API 连接")
+    actions = auth.add_subparsers(dest="action", required=True)
+    for action in ("status", "set", "delete", "test"):
+        cmd = actions.add_parser(action)
+        cmd.add_argument("provider", choices=KNOWN_PROVIDERS, nargs="?" if action == "status" else None)
+        if action == "set":
+            cmd.add_argument("--stdin", action="store_true")
+        cmd.add_argument("--json", action="store_true", help="输出 JSON（默认）")
+        cmd.set_defaults(func=_cmd_auth)
 
     # stats
     p_stats = sub.add_parser("stats", help="查看本地运行用量与返工统计")
@@ -543,6 +634,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("claude", "调用 Claude 全系列（Opus 5.5 / Sonnet 5.5）只读审核门禁（同 opus）"),
     ):
         p_o = sub.add_parser(cmd_name, help=cmd_help)
+        p_o.add_argument("--backend", choices=ALLOWED_GEMINI_BACKENDS, default="auto")
         p_o.add_argument("--stage", choices=ALLOWED_STAGES, default="kickoff")
         p_o.add_argument("--model", help="Claude 模型族或完整 ID（如 opus / sonnet / claude-sonnet-5-5-medium）")
         p_o.add_argument("--effort", choices=["low", "medium", "high"])
@@ -590,6 +682,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # codex
     p_c = sub.add_parser("codex", help="按白名单与安全沙箱派发/返工 Codex 执行任务")
+    p_c.add_argument("--backend", choices=("auto", "cli", "api"), default="auto")
+    p_c.add_argument("--oss", choices=("ollama", "lmstudio"))
     p_c.add_argument("--model", required=True)
     p_c.add_argument("--effort")
     p_c.add_argument("-i", "--image", action="append", dest="images")

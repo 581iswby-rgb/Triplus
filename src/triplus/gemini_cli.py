@@ -33,7 +33,7 @@ from .security import (
     windows_subprocess_kwargs,
 )
 
-ALLOWED_GEMINI_BACKENDS = ("auto", "agy", "gemini-cli")
+ALLOWED_GEMINI_BACKENDS = ("auto", "agy", "gemini-cli", "api")
 SAFE_CLI_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
 _AGY_QUOTA_ERROR_PATTERNS = (

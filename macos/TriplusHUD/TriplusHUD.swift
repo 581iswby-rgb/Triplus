@@ -3,6 +3,7 @@ import Combine
 import Darwin
 import Foundation
 import SwiftUI
+import WebKit
 import WidgetKit
 
 // MARK: - Data Models (matching `triplus quota --json`)
@@ -291,6 +292,7 @@ final class TriplusStore: ObservableObject {
     var onResizeRequested: ((Bool) -> Void)?
     var onHideRequested: (() -> Void)?
     var onQuitRequested: (() -> Void)?
+    var onOpenStudioRequested: (() -> Void)?
 
     private var timer: Timer?
     private let processLock = NSLock()
@@ -463,6 +465,14 @@ final class TriplusStore: ObservableObject {
 
         // 4. Fallback to python3 -m triplus
         return (resolvePythonBinary(), ["-m", "triplus", "quota", "--json"], nil)
+    }
+
+    func resolveStudioInvocation() -> (executable: String, arguments: [String], extraPythonPath: String?) {
+        let base = resolveInvocation()
+        if base.arguments.first == "-m" {
+            return (base.executable, ["-m", "triplus", "app", "--headless", "--port", "0", "--print-url"], base.extraPythonPath)
+        }
+        return (base.executable, ["app", "--headless", "--port", "0", "--print-url"], base.extraPythonPath)
     }
 
     func refresh(completion: (() -> Void)? = nil) {
@@ -802,7 +812,7 @@ struct TriplusHUDView: View {
                 activePct: gAct?.remainingPct,
                 secondaryPct: gSec?.remainingPct,
                 countdown: gAct?.countdown,
-                ok: snap.antigravity.ok,
+                ok: snap.antigravity.ok && g != nil,
                 allowed: true
             ),
             RingItem(
@@ -813,7 +823,7 @@ struct TriplusHUDView: View {
                 activePct: cAct?.remainingPct,
                 secondaryPct: cSec?.remainingPct,
                 countdown: cAct?.countdown,
-                ok: snap.antigravity.ok,
+                ok: snap.antigravity.ok && c != nil,
                 allowed: true
             ),
             RingItem(
@@ -824,7 +834,7 @@ struct TriplusHUDView: View {
                 activePct: xAct?.remainingPct,
                 secondaryPct: xSec?.remainingPct,
                 countdown: xAct?.countdown,
-                ok: snap.codex.ok,
+                ok: snap.codex.ok && x != nil,
                 allowed: x?.ordinaryUsageAllowed ?? true
             ),
         ]
@@ -860,6 +870,12 @@ struct TriplusHUDView: View {
                 .fixedSize()
 
                 Spacer(minLength: 4)
+
+                iconButton(
+                    symbol: "slider.horizontal.3",
+                    active: false,
+                    help: "打开 Triplus Studio 工作台"
+                ) { store.onOpenStudioRequested?() }
 
                 iconButton(
                     symbol: store.layerMode.symbol,
@@ -1014,6 +1030,10 @@ struct TriplusHUDView: View {
 
     @ViewBuilder
     private func menuControls() -> some View {
+        Button("打开 Triplus 工作台…") {
+            store.onOpenStudioRequested?()
+        }
+        Divider()
         Menu("配色主题") {
             ForEach(TriplusTheme.allCases) { theme in
                 Button(store.colorTheme == theme ? "✓ \(theme.title)" : theme.title) {
@@ -1097,6 +1117,278 @@ struct TriplusHUDView: View {
     }
 }
 
+// MARK: - Native Studio Window (WKWebView + Managed Loopback Backend)
+
+private struct StudioLaunchTicket: Decodable {
+    let ok: Bool?
+    let url: String?
+    let port: Int?
+}
+
+@MainActor
+final class StudioWindowController: NSObject, NSWindowDelegate, WKUIDelegate {
+    private let store: TriplusStore
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var serverProcess: Process?
+    private var studioURL: URL?
+    private var isStartingServer = false
+
+    init(store: TriplusStore) {
+        self.store = store
+        super.init()
+    }
+
+    func openStudio() {
+        ensureMainMenu()
+        NSApp.setActivationPolicy(.regular)
+        let win = ensureWindow()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        if let url = studioURL, let proc = serverProcess, proc.isRunning {
+            let themed = studioURLWithTheme(url)
+            if webView?.url == nil || webView?.url?.query != themed.query {
+                webView?.load(URLRequest(url: themed))
+            }
+            return
+        }
+        startStudioServerAndLoad()
+    }
+
+    private func studioURLWithTheme(_ base: URL) -> URL {
+        guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return base }
+        comps.queryItems = [URLQueryItem(name: "theme", value: store.colorTheme.rawValue)]
+        return comps.url ?? base
+    }
+
+    func reloadStudio() {
+        if let url = studioURL {
+            webView?.load(URLRequest(url: url))
+        }
+    }
+
+    func shutdown() {
+        guard let proc = serverProcess else { return }
+        serverProcess = nil
+        studioURL = nil
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+            if proc.isRunning && pid > 0 {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    private func ensureWindow() -> NSWindow {
+        if let existing = window {
+            return existing
+        }
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .default()
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1120, height: 760), configuration: cfg)
+        wv.uiDelegate = self
+        wv.autoresizingMask = [.width, .height]
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Triplus Studio"
+        win.backgroundColor = NSColor.windowBackgroundColor
+        win.minSize = NSSize(width: 820, height: 560)
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.contentView = wv
+        win.center()
+
+        self.webView = wv
+        self.window = win
+        return win
+    }
+
+    private func startStudioServerAndLoad() {
+        guard !isStartingServer else { return }
+        isStartingServer = true
+        webView?.loadHTMLString(
+            """
+            <!doctype html><html><head><meta charset="utf-8"><style>
+            :root{color-scheme:light dark}
+            body{margin:0;height:100vh;display:grid;place-items:center;font:14px -apple-system,sans-serif;
+            background:#f5f7fa;color:#526377}
+            @media(prefers-color-scheme:dark){body{background:#161b22;color:#9fb0c3}}
+            </style></head><body><div>正在启动本地 Triplus Studio…</div></body></html>
+            """,
+            baseURL: nil
+        )
+
+        let inv = store.resolveStudioInvocation()
+        Self.spawnServer(
+            executable: inv.executable,
+            arguments: inv.arguments,
+            extraPythonPath: inv.extraPythonPath
+        ) { [weak self] proc, urlString, errMsg in
+            Task { @MainActor [weak self] in
+                guard let self = self else {
+                    proc?.terminate()
+                    return
+                }
+                self.isStartingServer = false
+                if let proc = proc, let raw = urlString, let parsed = URL(string: raw) {
+                    self.serverProcess = proc
+                    self.studioURL = parsed
+                    self.webView?.load(URLRequest(url: self.studioURLWithTheme(parsed)))
+                } else {
+                    let safeErr = (errMsg ?? "无法启动本地 Studio 服务")
+                        .replacingOccurrences(of: "&", with: "&amp;")
+                        .replacingOccurrences(of: "<", with: "&lt;")
+                        .replacingOccurrences(of: ">", with: "&gt;")
+                    self.webView?.loadHTMLString(
+                        "<!doctype html><html><body style='font:14px -apple-system,sans-serif;padding:32px'><h3>Triplus Studio 启动失败</h3><pre>\(safeErr)</pre></body></html>",
+                        baseURL: nil
+                    )
+                }
+            }
+        }
+    }
+
+    nonisolated private static func spawnServer(
+        executable: String,
+        arguments: [String],
+        extraPythonPath: String?,
+        completion: @escaping @Sendable (Process?, String?, String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: executable)
+            proc.arguments = arguments
+
+            var env = ProcessInfo.processInfo.environment
+            let home = NSHomeDirectory()
+            let extraPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            env["PATH"] = (env["PATH"].map { $0 + ":" + extraPath }) ?? extraPath
+            if let pyPath = extraPythonPath {
+                if let existing = env["PYTHONPATH"], !existing.isEmpty {
+                    env["PYTHONPATH"] = pyPath + ":" + existing
+                } else {
+                    env["PYTHONPATH"] = pyPath
+                }
+            }
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardOutput = outPipe
+            proc.standardError = errPipe
+
+            do {
+                try proc.run()
+            } catch {
+                completion(nil, nil, error.localizedDescription)
+                return
+            }
+
+            // Drain stderr asynchronously so pipe never blocks
+            DispatchQueue.global(qos: .utility).async {
+                _ = errPipe.fileHandleForReading.readDataToEndOfFile()
+            }
+
+            let handle = outPipe.fileHandleForReading
+            var buffer = Data()
+            let deadline = Date().addingTimeInterval(15.0)
+            while Date() < deadline {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                buffer.append(chunk)
+                if let nl = buffer.firstIndex(of: 0x0A) {
+                    let lineData = buffer.subdata(in: 0..<nl)
+                    if let ticket = try? JSONDecoder().decode(StudioLaunchTicket.self, from: lineData),
+                       let url = ticket.url {
+                        // Keep draining stdout in background so server prints never block
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = handle.readDataToEndOfFile()
+                        }
+                        completion(proc, url, nil)
+                        return
+                    }
+                }
+            }
+            if proc.isRunning { proc.terminate() }
+            let rawOut = String(data: buffer, encoding: .utf8) ?? "未收到 Studio 启动地址"
+            completion(nil, nil, rawOut)
+        }
+    }
+
+    private func ensureMainMenu() {
+        guard NSApp.mainMenu == nil else { return }
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "打开 Triplus 工作台", action: #selector(openAction), keyEquivalent: "o").target = self
+        appMenu.addItem(withTitle: "刷新工作台", action: #selector(reloadAction), keyEquivalent: "r").target = self
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "关闭工作台窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(withTitle: "退出 Triplus", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openAction() { openStudio() }
+    @objc private func reloadAction() { reloadStudio() }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "Triplus Studio"
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+        completionHandler()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping @MainActor (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = "确认操作"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确认")
+        alert.addButton(withTitle: "取消")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
+}
+
 // MARK: - Floating Panel & AppDelegate
 
 final class FloatingHUDPanel: NSPanel {
@@ -1106,6 +1398,7 @@ final class FloatingHUDPanel: NSPanel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = TriplusStore()
+    private var studioController: StudioWindowController?
     private var panel: FloatingHUDPanel!
     private var statusItem: NSStatusItem!
     private var hostingView: NSHostingView<TriplusHUDView>!
@@ -1148,13 +1441,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             store.isPositionLocked = false
         }
 
+        let openStudioOnLaunch = args.contains("--open-app")
+
         if previewOutPath == nil, let bundleID = Bundle.main.bundleIdentifier {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
             if running.count > 1 {
+                var info: [String: String] = [:]
+                if let requestedTheme { info["palette"] = requestedTheme.rawValue }
+                if openStudioOnLaunch { info["openApp"] = "1" }
                 DistributedNotificationCenter.default().postNotificationName(
                     Notification.Name("io.github.triplus.hud.show"),
                     object: requestedLayer?.rawValue,
-                    userInfo: requestedTheme.map { ["palette": $0.rawValue] },
+                    userInfo: info.isEmpty ? nil : info,
                     deliverImmediately: true
                 )
                 NSApp.terminate(nil)
@@ -1186,6 +1484,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setupStatusBar()
         bindStore()
         store.startAutoRefresh()
+        if openStudioOnLaunch && previewOutPath == nil {
+            openStudioWindow()
+        }
 
         if let snapPath = snapshotFilePath, store.loadSnapshotFromFile(snapPath) {
             self.resizePanelToFit(animated: false)
@@ -1211,6 +1512,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            studioController?.shutdown()
+        }
         store.cancelActiveProcess()
     }
 
@@ -1353,6 +1657,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.onQuitRequested = {
             NSApp.terminate(nil)
         }
+        store.onOpenStudioRequested = { [weak self] in
+            self?.openStudioWindow()
+        }
+    }
+
+    private func openStudioWindow() {
+        let work: @Sendable () -> Void = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                if self.studioController == nil {
+                    self.studioController = StudioWindowController(store: self.store)
+                }
+                self.studioController?.openStudio()
+            }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
     @objc private func handleShowNotification(_ note: Notification) {
@@ -1361,6 +1685,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if let raw = note.object as? String, let requested = HUDLayerMode(rawValue: raw) {
             store.setLayerMode(requested)
+        }
+        if (note.userInfo?["openApp"] as? String) == "1" {
+            openStudioWindow()
         }
         panel.orderFrontRegardless()
         store.refresh()
@@ -1382,6 +1709,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func statusItemClicked(_ sender: AnyObject?) {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp {
             let menu = NSMenu()
+            menu.addItem(withTitle: "打开 Triplus 工作台…", action: #selector(triggerOpenStudio), keyEquivalent: "o")
+            menu.addItem(NSMenuItem.separator())
             menu.addItem(withTitle: panel.isVisible ? "隐藏看板" : "显示看板", action: #selector(togglePanelVisibility), keyEquivalent: "")
             menu.addItem(withTitle: "立即刷新额度", action: #selector(triggerRefresh), keyEquivalent: "r")
             menu.addItem(NSMenuItem.separator())
@@ -1459,11 +1788,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.toggleLoginItem()
     }
 
+    @objc private func triggerOpenStudio() {
+        openStudioWindow()
+    }
+
     @objc private func triggerQuit() {
         NSApp.terminate(nil)
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
         UserDefaults.standard.set(panel.frame.origin.x, forKey: "TriplusPosX")
         UserDefaults.standard.set(panel.frame.origin.y, forKey: "TriplusPosY")
     }

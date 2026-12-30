@@ -2,9 +2,35 @@
 
 > **Three-tier AI orchestration & real-time concentric-ring quota observability for Antigravity + Codex.**
 
-Triplus bridges **Antigravity** (all available **Gemini** & **Claude** models) and local **Codex Plus CLI** (all visible models with weighted preferences) into one disciplined, quota-aware engineering workflow — packaged simultaneously as an **Antigravity Plugin/Skill**, a **zero-dependency Python CLI**, a **cross-platform loopback web dashboard**, a **self-contained native macOS desktop widget / HUD**, and a **Windows WPF floating HUD + tray icon**.
+Triplus runs Gemini writing tasks, Claude reviews and Codex execution through local CLIs or direct HTTPS APIs. The Python CLI and local Studio use only the standard library. The existing macOS and Windows HUDs remain available for quota monitoring.
 
 ---
+
+## Local Studio and API access
+
+Run `triplus app` to open **Triplus Studio** — in a native macOS `WKWebView` desktop window when `TriplusHUD.app` is built/installed (also accessible via the 1-click header button on `TriplusHUD`, the macOS menu bar / right-click menu **打开 Triplus 工作台…**, and the Windows tray menu, or pass `triplus app --browser` to open in your default browser). Use `triplus app --headless --port 0 --print-url` to print a single JSON line containing the assigned port and URL. Studio shares the 5 dual-calibrated HUD color themes and includes the quota dashboard, connection settings, model catalog and task workbench.
+
+1. Open **连接与 API**. Choose Auto, CLI or API and configure each provider you want to use. For a local OpenAI-compatible server, enter its full API root, for example `http://127.0.0.1:11434/v1`, and its model ID. Leave the key blank if the server needs no authentication.
+2. Use **测试连接** to list models without running a completion. Save the settings, then open **全量模型库** and select **刷新实时目录** (live-discovered models are shown by default; uncheck **仅显示本机已发现模型** to browse offline and Enterprise baselines, or toggle **包含隐藏模型**).
+3. Use **送入工作台** to select a model. Review the working directory and context files before submitting. Direct APIs receive the prompt and selected context. Codex API mode returns text and cannot execute local tools, modify files, or resume a CLI thread.
+
+```bash
+triplus auth set gemini
+triplus auth status
+triplus auth test gemini
+triplus models --refresh --json
+triplus models --source codex --no-hidden
+triplus gemini --backend api --lock-blocks --prompt-file draft.md
+triplus claude --backend api --stage final --prompt-file brief.md
+triplus codex --backend api --model gpt-5-mini --workdir . --prompt "Explain this design"
+triplus codex --backend cli --oss ollama --model llama3.2 --workdir . --prompt "Review this project"
+```
+
+`auth set` uses a hidden prompt or reads from `--stdin`. The providers `gemini`, `anthropic`, `openai`, and `custom_openai` first check `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and `TRIPLUS_CUSTOM_API_KEY` respectively. Removing a saved credential leaves environment variables untouched. The default stores are macOS Keychain, Windows DPAPI and a private plaintext file on other POSIX systems. See [Security](SECURITY.md) for details.
+
+In Auto mode, missing CLIs can trigger API calls. Claude and Gemini can also switch after authentication or quota failures. Gemini uses its configured standalone CLI fallback first when eligible. Select CLI to disable automatic API fallback, or specify a backend per invocation. Direct API requests may incur provider charges.
+
+The API rings count locally recorded tokens over rolling five-hour and seven-day windows. Initial budgets are 100,000 and 1,000,000 tokens per provider, adjustable in Studio. The countdown shows the next usage entry to leave the window. These are local estimates, independent of the provider's actual balance. Missing usage data, disabled logging and log rotation can reduce the totals. Default telemetry retains 500 entries. The catalog refresh interval defaults to 300 seconds. Set `TRIPLUS_MODELS_CACHE_FILE` to an empty string to disable disk caching.
 
 ## Architecture
 
@@ -36,7 +62,7 @@ All visible models across **Gemini**, **Claude**, and **Codex** are evaluated to
 
 - **Zero external Python dependencies**: pure Python 3.10+ standard library.
 - **Strict security guardrails**:
-  - Configurable 3-family model catalog & weighted Codex preferences (all visible Codex models enabled, `gpt-6.2-*` series downweighted by default, auto-routing effort capped at `xhigh`);
+  - Configurable 3-family model catalog & weighted Codex preferences (11 baseline Codex models plus discovered models, `gpt-6.2-*` series downweighted by default, auto-routing effort capped at `xhigh`);
   - Forced `workspace-write` sandbox override (blocks `danger-full-access` without explicit opt-in);
   - Symlink-resolved sensitive directory blocklist (`/`, `$HOME`, `~/.ssh`, `~/.aws`, `~/.codex`, `~/.gemini`, `/etc`, `/Applications`, etc.) on both `--workdir` and `--add-dir`;
   - Strict regex validation on `--conversation` and `--resume` IDs to prevent CLI flag injection;
@@ -55,8 +81,8 @@ All visible models across **Gemini**, **Claude**, and **Codex** are evaluated to
 ### Prerequisites
 
 - Python `>= 3.10`
-- [Antigravity](https://antigravity.google) (`agy` CLI logged in)
-- Local Codex CLI (`codex` logged in via ChatGPT / Codex Plus)
+- For CLI execution, install and sign in to [Antigravity](https://antigravity.google) (`agy`) or Codex (`codex`).
+- For direct API execution, configure a provider in Studio or with `triplus auth`. No CLI login is required.
 - *(Optional, Neon overflow fallback & supervisor takeover)* [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini` logged in, `@google/gemini-cli`)
 - *(Optional, macOS HUD only)* Xcode Command Line Tools (`xcode-select --install`)
 

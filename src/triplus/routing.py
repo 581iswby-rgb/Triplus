@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import DEFAULT_CONFIG, load_config
+from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, load_config
+from .providers import available_provider, provider_config
+from .secrets import list_provider_statuses
 
 CANONICAL_TASK_TYPES = ("general", "code", "writing", "vision", "review")
 CANONICAL_UNCERTAINTIES = ("low", "medium", "high")
@@ -404,7 +406,7 @@ def evaluate_route(
     ag_ok = _antigravity_ok(quota_snapshot)
     cli_avail = _resolve_cli_available(quota_snapshot, gemini_cli_available)
 
-    return {
+    plan = {
         "task_type": norm_task,
         "tier": norm_tier,
         "complexity": norm_comp,
@@ -438,19 +440,52 @@ def evaluate_route(
         },
     }
 
+    prefer = loaded.get("api", {}).get("prefer_mode", "auto")
+    snap = quota_snapshot or {}
+    statuses = snap.get("api_providers")
+    if statuses is None:
+        statuses = list_provider_statuses(loaded)
+    for family, rec in plan["recommendations"].items():
+        provider = available_provider(family, loaded, statuses)
+        if not provider or prefer == "cli":
+            continue
+        parent = snap.get("codex" if family == "codex" else "antigravity") or {}
+        bucket = parent.get(family) or {}
+        binary = find_codex_binary if family == "codex" else find_agy_binary
+        if prefer != "api" and bucket.get("source") != "api_budget":
+            if parent.get("ok") is True or (not parent and binary(loaded)):
+                continue
+            if family == "gemini" and cli_avail and rec.get("backend") == "gemini-cli":
+                continue
+        info = provider_config(loaded, provider)
+        field = "writing_model" if family == "gemini" and norm_task == "writing" else "default_model"
+        mid = info.get(field) or info["default_model"]
+        if not mid:
+            continue
+        rec.update(backend="api", provider=provider, family=family, alternatives=[],
+                   model=mid, reason=f"使用 {provider} API 的 {mid}")
+        if rec.get("status") == "paused":
+            rec.update(model=None, reason="API 预算耗尽，暂停派发")
+        for key in ("ranked_candidates", "weight", "downweighted", "replaces_agy_model",
+                    "replaces_agy_family", "cli_model"):
+            rec.pop(key, None)
+    return plan
+
 
 def format_route(plan: dict[str, Any]) -> str:
     rec = plan["recommendations"]
     g, c, x = rec["gemini"], rec["claude"], rec["codex"]
     g_backend = g.get("backend", "agy")
+    c_meta = "backend=api, " if c.get("backend") == "api" else ""
+    x_meta = "backend=api, " if x.get("backend") == "api" else ""
     g_meta = f"backend={g_backend}, effort={g['effort']}" if g_backend != "agy" else f"effort={g['effort']}"
     return "\n".join(
         [
             f"Triplus 动态路由建议  |  类型: {plan['task_type']}  |  级别: {plan['tier']}  |  复杂度: {plan['complexity']}  | 不确定性: {plan['uncertainty']}  |  纪律: {plan['engineering_discipline']}",
             "-" * 76,
             f"[Gemini]  {g['model']:<28} ({g_meta})  |  {g['reason']}",
-            f"[Claude]  {c['model']:<28} (gate={c['gate']}, effort={c['effort']})  |  {c['reason']}",
-            f"[Codex ]  {(x['model'] or 'paused'):<28} (effort={x['effort'] or '-'}, status={x['status']})  |  {x['reason']}",
+            f"[Claude]  {c['model']:<28} ({c_meta}gate={c['gate']}, effort={c['effort']})  |  {c['reason']}",
+            f"[Codex ]  {(x['model'] or 'paused'):<28} ({x_meta}effort={x['effort'] or '-'}, status={x['status']})  |  {x['reason']}",
             "-" * 76,
             f"备选  Gemini: {', '.join(g['alternatives']) or '-'}  |  Claude: {', '.join(c['alternatives']) or '-'}  |  Codex: {', '.join(x['alternatives']) or '-'} (6.2 降权)",
         ]

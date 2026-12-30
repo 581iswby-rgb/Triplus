@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
                     "xhigh": "gemini-4-hydrogen-xhigh",
                 },
                 "weight": 60,
+            },
+            **{
+                family: {
+                    "models_by_effort": {e: f"{family}-{e}" for e in ("low", "medium", "high")},
+                    "weight": 80,
+                }
+                for family in ("gemini-4-argon", "gemini-3-8-flash", "gemini-3-7-flash",
+                               "gemini-3-6-flash", "gemini-3-1-pro")
             },
             "gemini-orchestrator": {
                 "models_by_effort": {
@@ -122,7 +131,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "low_difficulty_model": "gpt-6.1-sol",
         "vision_model": "gpt-6.1-terra",
         "lightweight_model": "gpt-6-luna",
+        "allow_discovered_models": True,
+        "include_hidden_models": True,
         "allowed_models": {
+            "gpt-reserve": ["low", "medium", "high", "xhigh", "max"],
+            "codex-auto-review": ["low", "medium", "high", "xhigh", "max"],
             "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
             "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max", "ultra"],
             "gpt-6.1-terra": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -134,6 +147,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
         },
         "model_weights": {
+            "gpt-reserve": 65,
+            "codex-auto-review": 72,
             "gpt-6.3-astra": 100,
             "gpt-6.1-sol": 88,
             "gpt-6.1-terra": 84,
@@ -147,6 +162,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "downweighted_prefixes": ["gpt-6.2-"],
         "auto_max_effort": "xhigh",
         "default_effort_by_model": {
+            "gpt-reserve": "medium",
+            "codex-auto-review": "medium",
             "gpt-6.3-astra": "high",
             "gpt-6.1-sol": "medium",
             "gpt-6.1-terra": "medium",
@@ -162,6 +179,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "default_sandbox": "workspace-write",
         "timeout_seconds": 600,
         "forbidden_paths": [],
+    },
+    "models_cache_ttl_seconds": 300,
+    "api": {
+        "prefer_mode": "auto",
+        "gemini": {
+            "base_url": "https://generativelanguage.googleapis.com",
+            "default_model": "gemini-2.5-flash", "writing_model": "gemini-2.5-pro",
+            "five_hour_token_budget": 100000, "weekly_token_budget": 1000000,
+        },
+        "anthropic": {
+            "base_url": "https://api.anthropic.com",
+            "default_model": "claude-sonnet-4-6", "light_model": "claude-haiku-4-5",
+            "five_hour_token_budget": 100000, "weekly_token_budget": 1000000,
+        },
+        "openai": {
+            "base_url": "https://api.openai.com/v1",
+            "default_model": "gpt-5-mini", "light_model": "gpt-4.1-mini",
+            "five_hour_token_budget": 100000, "weekly_token_budget": 1000000,
+        },
+        "custom_openai": {
+            "base_url": "", "default_model": "", "light_model": "",
+            "five_hour_token_budget": 100000, "weekly_token_budget": 1000000,
+        },
     },
     "quota": {
         "cache_ttl_seconds": 60,
@@ -222,6 +262,26 @@ def resolve_quota_cache_path(cfg: dict[str, Any] | None = None, override: Path |
     return default_quota_cache_path()
 
 
+def resolve_models_cache_path(cfg: dict[str, Any] | None = None) -> Path | None:
+    override = os.environ.get("TRIPLUS_MODELS_CACHE_FILE")
+    if override is not None:
+        return Path(override).expanduser() if override.strip() else None
+    return state_dir() / "models-cache.json"
+
+
+def write_private_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".triplus-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.chmod(name, 0o600)
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
     for k, v in override.items():
@@ -252,12 +312,7 @@ def write_default_config(path: str | Path | None = None, *, overwrite: bool = Fa
     cfg_path = Path(path).expanduser() if path else default_config_path()
     if cfg_path.exists() and not overwrite:
         return cfg_path
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    cfg_path.write_text(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    try:
-        os.chmod(cfg_path, 0o600)
-    except OSError:
-        pass
+    write_private_json(cfg_path, DEFAULT_CONFIG)
     return cfg_path
 
 

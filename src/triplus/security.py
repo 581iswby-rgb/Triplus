@@ -46,6 +46,7 @@ DEFAULT_FORBIDDEN_HOME_SUBDIRS = (
     ".codex",
     ".gemini",
     ".config/triplus",
+    ".local/state/triplus",
     ".config/gcloud",
     ".docker",
     ".npmrc",
@@ -335,12 +336,13 @@ def redact_sensitive(obj: Any) -> Any:
                 # Retain only numeric dashboard aggregates, never credentials.
                 cleaned[k] = {
                     name: count for name, count in v.items()
-                    if (name in {"runs_with_usage", "input_tokens", "cached_tokens", "output_tokens", "thinking_tokens", "total_tokens"}
+                    if (name in {"runs_with_usage", "cache_read_input_tokens", "input_tokens", "cached_tokens", "output_tokens", "thinking_tokens", "total_tokens"}
                         and type(count) is int and count >= 0)
                     or (name == "cache_hit_pct" and (count is None or (type(count) in (int, float) and count == count and count >= 0)))
                 }
                 continue
-            token_count = (kl in {"cache_read_tokens", "input_tokens", "cached_tokens", "output_tokens", "thinking_tokens", "total_tokens"}
+            token_count = (kl in {"cache_read_input_tokens", "used_tokens", "budget_tokens", "five_hour_token_budget",
+                                   "weekly_token_budget", "cache_read_tokens", "input_tokens", "cached_tokens", "output_tokens", "thinking_tokens", "total_tokens"}
                            and type(v) is int and v >= 0)
             if any(sub in kl for sub in SENSITIVE_KEY_SUBSTRINGS) and not token_count:
                 continue

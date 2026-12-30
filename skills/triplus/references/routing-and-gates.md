@@ -114,6 +114,9 @@
 | Codex 执行（全可见模型） | `triplus codex --model gpt-6.3-astra\|gpt-6.1-sol\|gpt-6.1-terra\|gpt-6-luna --effort <lvl> --workdir <dir> --prompt <text>` |
 | Codex 返工 | `triplus codex --model <m> --effort <lvl> --workdir <dir> --resume <thread_id> --prompt <feedback>` |
 | 跨平台实时网页看板 | `triplus dashboard` |
+| 原生 / 本地全功能工作台 App | `triplus app`（macOS 唤起 `TriplusHUD.app` 原生窗口，`--browser` 强制浏览器） |
+| 全量模型发现（CLI + API） | `triplus models [--refresh] [--source all\|agy\|codex\|api] [--no-hidden] [--json]` |
+| 系统凭据与 API 连通性 | `triplus auth status` / `triplus auth set <gemini\|anthropic\|openai\|custom_openai>` / `triplus auth test <provider>` |
 | macOS 桌面小组件 / 浮窗 | `triplus hud` / `triplus hud --mode desktop\|floating\|normal` / `triplus hud --build` |
 | Windows WPF 浮窗与托盘 | `triplus hud`，环境检查用 `triplus doctor` |
 | 初始化/查看配置 | `triplus config init` / `triplus config show` |
@@ -128,4 +131,5 @@
 - **长文锁块**：`triplus gemini --lock-blocks` 自动锁定 Markdown 围栏代码块与管道表格为稳定占位符，调用 `agy` 或 `gemini-cli` 返回后逐字节还原并输出 `locked_blocks` 完整性报告（缺块或重复占位符时附告警）。
 - **用量与返工观测**：新运行会在 `runs.jsonl` 记录规范化 `usage`（含 `agy` `cache_read_tokens` 归并）、Codex `mode`/`turns` 与 `resumed`；通过 `triplus stats` 或 `triplus dashboard` 网页看板汇总 token、缓存命中率、模型占比、Codex 返工率与 Claude verdict 分布（兼容旧日志）。
 - **60 秒额度快照缓存**：`triplus route` 与 `triplus gemini --check-quota` 默认复用 60 秒内的本地 `0600` 快照（`route --fresh` 强制刷新；`quota --max-age 60` 按需读缓存；`TRIPLUS_QUOTA_CACHE_FILE=""` 禁用缓存）。
-- **视觉传图与原生 Codex 控制**：`triplus codex` 支持 `-i/--image <file>`（可重复，配合 `gpt-6.1-terra`）、原生 `--effort`、`--verbosity low|medium|high` 与 `--reasoning-summary auto|concise|detailed|none`。
+- **视觉传图与原生 Codex 控制**：`triplus codex` 支持 `-i/--image <file>`（可重复，配合 `gpt-6.1-terra`）、原生 `--effort`、`--verbosity low|medium|high`、`--reasoning-summary auto|concise|detailed|none` 以及 `--oss ollama|lmstudio`。
+- **全量模型目录、直连 API 与工作台 App**：支持 `--backend auto|cli|api`（`gemini` 另支持 `gemini-cli`）；密钥存入 macOS Keychain / Windows DPAPI（绝不落盘至 `config.json` 或 `runs.jsonl`），无 CLI 订阅的纯 API 用户可配置 5h/每周 Token 预算驱动同心圆环并通过 `triplus app` 图形化管理密钥、模型与任务。

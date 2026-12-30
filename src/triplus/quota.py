@@ -25,7 +25,9 @@ from typing import Any
 
 from . import __version__
 from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path, default_telemetry_path, resolve_quota_cache_path
-from .stats import load_runs, summarize_runs
+from .stats import load_runs, normalize_usage, summarize_runs
+from .secrets import list_provider_statuses
+from .providers import available_provider, provider_config
 from .routing import rank_codex_models
 from .security import escape_html_text, redact_sensitive, terminate_process_tree as _terminate_process_tree, windows_subprocess_kwargs
 
@@ -174,17 +176,7 @@ def _parse_codex_window(win: dict[str, Any] | None, now: dt.datetime) -> dict[st
     }
 
 
-def fetch_codex_quota(
-    now: dt.datetime,
-    *,
-    codex_bin: str | None = None,
-    timeout: int = 20,
-    high_model: str = "gpt-6.3-astra",
-    low_model: str = "gpt-6.1-sol",
-) -> dict[str, Any]:
-    if not codex_bin:
-        return {"ok": False, "error": "未找到 Codex CLI 可执行文件", "codex": None}
-
+def _codex_rpc(codex_bin: str, method: str, timeout: int) -> dict[str, Any]:
     proc: subprocess.Popen[str] | None = None
     try:
         popen_kwargs: dict[str, Any] = {
@@ -273,16 +265,53 @@ def fetch_codex_quota(
         init_resp = read_response(1)
         if not init_resp or "error" in init_resp:
             err_msg = (init_resp or {}).get("error") or (stderr_tail[-1] if stderr_tail else "initialize 超时或失败")
-            return {"ok": False, "error": f"Codex app-server 初始化失败: {err_msg}", "codex": None}
+            raise ValueError(f"Codex app-server 初始化失败: {err_msg}")
 
         send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
-        send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}})
-        rl_resp = read_response(2)
-        if not rl_resp or "result" not in rl_resp:
-            err_msg = (rl_resp or {}).get("error") or (stderr_tail[-1] if stderr_tail else "account/rateLimits/read 超时")
-            return {"ok": False, "error": f"Codex 额度读取失败: {err_msg}", "codex": None}
+        params = {"includeHidden": True} if method == "model/list" else {}
+        models = []
+        seen = set()
+        request_id = 2
+        while True:
+            send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+            response = read_response(request_id)
+            if not response or not isinstance(response.get("result"), dict):
+                error = (response or {}).get("error") or (stderr_tail[-1] if stderr_tail else "超时")
+                raise ValueError(f"{method} 失败: {error}")
+            result = response["result"]
+            if method != "model/list":
+                return result
+            models.extend(result.get("data") or [])
+            cursor = result.get("nextCursor")
+            if not cursor or cursor in seen:
+                return {"data": models}
+            seen.add(cursor)
+            params["cursor"] = cursor
+            request_id += 1
+    finally:
+        if proc is not None:
+            _terminate_process_tree(proc)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
-        res = rl_resp["result"]
+
+def fetch_codex_quota(
+    now: dt.datetime,
+    *,
+    codex_bin: str | None = None,
+    timeout: int = 20,
+    high_model: str = "gpt-6.3-astra",
+    low_model: str = "gpt-6.1-sol",
+) -> dict[str, Any]:
+    if not codex_bin:
+        return {"ok": False, "error": "未找到 Codex CLI 可执行文件", "codex": None}
+
+    try:
+        res = _codex_rpc(codex_bin, "account/rateLimits/read", timeout)
         primary_rl = res.get("rateLimits") or {}
         by_id_raw = res.get("rateLimitsByLimitId") or {}
         extra_buckets: list[dict[str, Any]] = []
@@ -329,15 +358,6 @@ def fetch_codex_quota(
         return {"ok": True, "error": None, "codex": codex_info}
     except Exception as exc:
         return {"ok": False, "error": f"Codex 额度查询异常: {exc}", "codex": None}
-    finally:
-        if proc is not None:
-            _terminate_process_tree(proc)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
 
 
 def _min_pct(five_h: dict[str, Any] | None, weekly: dict[str, Any] | None) -> float | None:
@@ -412,6 +432,8 @@ def compute_routing(
         opus_gate_rec = "unavailable"
         claude_rec_family = claude_primary
         opus_note = f"Antigravity 额度读取失败：{ag.get('error')}"
+    elif not c and ag.get("source") == "api_budget":
+        opus_gate_rec, claude_rec_family, opus_note = "unavailable", claude_primary, "Claude 未连接"
     elif opus_min is not None and opus_min <= crit_threshold:
         opus_gate_rec = "skip-quota-low"
         claude_rec_family = claude_fallback
@@ -463,6 +485,22 @@ def compute_routing(
         gem_policy = "prefer-neon-carbon"
         gem_backend = "agy"
 
+    if not g and ag.get("source") == "api_budget":
+        gem_policy, gem_note = "unavailable", "Gemini 未连接"
+    if g.get("source") == "api_budget":
+        gem_backend = "api"
+        gem_policy = "api-budget"
+        gem_default = provider_config(loaded, g["provider"])["default_model"]
+        gem_writing = provider_config(loaded, g["provider"]).get("writing_model") or gem_default
+        gem_note = f"Gemini API 预算剩余 {neon_min:g}%"
+    if c.get("source") == "api_budget":
+        claude_rec_family = provider_config(loaded, c["provider"])["default_model"]
+        opus_note = f"Claude API 预算剩余 {opus_min:g}%"
+    if x.get("source") == "api_budget":
+        info = provider_config(loaded, x["provider"])
+        low_model = info.get("light_model") or info["default_model"]
+        codex_high_rec = info["default_model"] if codex_allowed else "paused"
+        codex_note = f"Codex API 预算剩余 {codex_min:g}%"
     ranked = rank_codex_models(loaded)
     if allowed_models is not None:
         allowed_set = set(allowed_models)
@@ -497,6 +535,7 @@ def compute_routing(
                 "available_families": sorted((gcfg.get("families") or {}).keys()),
             },
             "opus": {
+                "active_backend": "api" if c.get("source") == "api_budget" else "agy",
                 "min_remaining_pct": opus_min,
                 "health": opus_health,
                 "recommended_policy": opus_gate_rec,
@@ -506,6 +545,7 @@ def compute_routing(
                 "available_families": sorted((rcfg.get("families") or {}).keys()),
             },
             "codex": {
+                "active_backend": "api" if x.get("source") == "api_budget" else "cli",
                 "min_remaining_pct": codex_min,
                 "health": codex_health,
                 "recommended_high_model": codex_high_rec,
@@ -590,6 +630,52 @@ def _write_widget_snapshot(snap: dict[str, Any]) -> None:
         pass  # A protected or unavailable container must never break quota collection.
 
 
+def _compute_api_budget_window(rows, *, window_seconds: int, budget_tokens: int,
+                               now: dt.datetime) -> dict[str, Any]:
+    span = dt.timedelta(seconds=window_seconds)
+    used, first = 0, None
+    for row in rows:
+        if row.get("backend", "api") != "api":
+            continue
+        ts = _parse_iso_utc(str(row.get("ts", "")))
+        tokens = (normalize_usage(row.get("usage")) or {}).get("total_tokens", 0)
+        if ts and now - span < ts <= now and tokens:
+            used += tokens
+            first = min(first, ts) if first else ts
+    pct = min(100.0, round(used * 100 / budget_tokens, 2)) if budget_tokens > 0 else 100.0
+    return dict(remaining_pct=round(100 - pct, 2), used_pct=pct, used_tokens=used,
+                budget_tokens=budget_tokens, source="api_budget",
+                **format_reset(first + span if first else None, now))
+
+
+def _apply_api_budgets(cfg, statuses, ag, codex, path, now):
+    prefer = cfg.get("api", {}).get("prefer_mode", "auto")
+    rows = None
+    ag_ok = ag.get("ok")
+    for family, target in (("gemini", ag), ("claude", ag), ("codex", codex)):
+        if prefer != "api" and (ag_ok if target is ag else codex.get("ok")):
+            continue
+        provider = available_provider(family, cfg, statuses)
+        if not provider:
+            continue
+        if rows is None:
+            rows = load_runs(path, days=7) if path else []
+        info = provider_config(cfg, provider)
+        selected = [r for r in rows if r.get("backend") == "api" and
+                    str(r.get("role", "")).startswith(("opus", "claude") if family == "claude" else family)
+                    and r.get("provider", provider) == provider]
+        bucket = dict(source="api_budget", provider=provider)
+        for name, hours in (("five_hour", 5), ("weekly", 168)):
+            bucket[name] = _compute_api_budget_window(selected, window_seconds=hours*3600,
+                                                      budget_tokens=int(info[name+"_token_budget"]), now=now)
+        if family == "codex":
+            remaining = _min_pct(bucket["five_hour"], bucket["weekly"])
+            bucket.update(plan_type="api", ordinary_usage_allowed=remaining > 0, reset_credits_available=0,
+                          buckets_by_limit_id=[], reset_credits=[])
+        target.update(ok=True, source="api_budget", error=None)
+        target[family] = bucket
+
+
 def collect_snapshot(
     *,
     cfg: dict[str, Any] | None = None,
@@ -617,6 +703,7 @@ def collect_snapshot(
     t_path = runs_file if runs_file is not None else resolve_telemetry_path(loaded)
     stats_runs_path = runs_file if runs_file is not None else (resolve_telemetry_path(loaded) or default_telemetry_path())
     now = dt.datetime.now(dt.timezone.utc)
+    statuses = list_provider_statuses(loaded)
     cache_allowed = cache_file is not None or (agy_bin is None and codex_bin is None)
     cpath = resolve_quota_cache_path(loaded, cache_file) if cache_allowed else None
     if max_age_seconds is not None and max_age_seconds > 0 and cpath is not None:
@@ -625,7 +712,10 @@ def collect_snapshot(
             if isinstance(cached, dict) and (cached.get("antigravity", {}).get("ok") or cached.get("codex", {}).get("ok")):
                 ts = _parse_iso_utc(cached.get("collected_at_utc"))
                 routing = cached.get("routing") or {}
-                if (ts is not None and -5 <= (now - ts).total_seconds() <= max_age_seconds
+                if (cached.get("api_providers") == statuses
+                        and not any(cached.get(k, {}).get("source") == "api_budget" for k in ("antigravity", "codex"))
+                        and loaded.get("api", {}).get("prefer_mode") != "api"
+                        and ts is not None and -5 <= (now - ts).total_seconds() <= max_age_seconds
                         and routing.get("warn_threshold_pct") == warn
                         and routing.get("critical_threshold_pct") == crit):
                     cached["recent_runs"] = read_recent_runs(t_path)
@@ -652,6 +742,7 @@ def collect_snapshot(
         ag = fut_ag.result()
         codex = fut_cx.result()
 
+    _apply_api_budgets(loaded, statuses, ag, codex, t_path, now)
     routing = compute_routing(
         ag,
         codex,
@@ -679,6 +770,7 @@ def collect_snapshot(
         "schema_version": "1.0",
         "collected_at_utc": now.isoformat().replace("+00:00", "Z"),
         "collected_at_local": now.astimezone(_local_tz()).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "api_providers": statuses,
         "compact_bar": compact,
         "antigravity": ag,
         "codex": codex,
@@ -691,6 +783,8 @@ def collect_snapshot(
             "Claude/GPT 桶覆盖 Opus 5.5 / Sonnet 5.5，Codex 共享池覆盖全部 Codex 模型（6.2 系列权重已调低）。"
         ),
     }
+    if ag.get("source") == "api_budget" or codex.get("source") == "api_budget":
+        snap["bucket_disclosure"] = "API 预算按本机运行记录滚动统计 5 小时和 7 天用量，倒计时指向下一笔用量移出窗口的时间。"
     cleaned = redact_sensitive(snap)
     if (ag.get("ok") or codex.get("ok")) and cpath is not None:
         tmp: str | None = None
@@ -742,8 +836,8 @@ def format_summary(snap: dict[str, Any]) -> str:
     cx = snap["codex"]
     x = cx.get("codex") or {}
 
-    lines.append(row("Gemini (4 Neon+)", g.get("five_hour"), g.get("weekly"), None if ag.get("ok") else ag.get("error")))
-    lines.append(row("Claude (Opus/Son)", c.get("five_hour"), c.get("weekly"), None if ag.get("ok") else ag.get("error")))
+    lines.append(row("Gemini (API)" if g.get("source") else "Gemini (4 Neon+)", g.get("five_hour"), g.get("weekly"), None if ag.get("ok") else ag.get("error")))
+    lines.append(row("Claude (API)" if c.get("source") else "Claude (Opus/Son)", c.get("five_hour"), c.get("weekly"), None if ag.get("ok") else ag.get("error")))
     lines.append(
         row(
             f"Codex ({x.get('plan_type') or 'plus'})",
@@ -804,9 +898,62 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
         --card-border: rgba(15,23,42,0.08);
       }
     }
-    body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+    /* Self-contained layout rules matching the Generative UI utility classes */
+    * { box-sizing: border-box; border: 0 solid var(--border); }
+    body {
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+      background: var(--background); color: var(--foreground); margin: 0; padding: 20px 16px;
+      -webkit-font-smoothing: antialiased;
+    }
+    #app {
+      max-width: 448px; margin: 0 auto; background: var(--card);
+      border: 1px solid var(--card-border); border-radius: 16px; padding: 16px 18px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+    }
+    .space-y-3 > * + * { margin-top: 12px; }
+    .space-y-1 > * + * { margin-top: 4px; }
+    .flex { display: flex; }
+    .flex-col { flex-direction: column; }
+    @media (min-width: 420px) { .sm\\:flex-row { flex-direction: row; } }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-center { align-items: center; }
+    .items-baseline { align-items: baseline; }
+    .justify-between { justify-content: space-between; }
+    .gap-4 { gap: 16px; } .gap-3 { gap: 12px; } .gap-2 { gap: 8px; }
+    .gap-1\\.5 { gap: 6px; } .gap-1 { gap: 4px; }
+    .min-w-0 { min-width: 0; } .shrink-0 { flex-shrink: 0; } .w-full { width: 100%; }
+    .w-36 { width: 144px; } .h-36 { height: 144px; }
+    .w-1\\.5 { width: 6px; } .h-6 { height: 24px; }
+    .p-3 { padding: 12px; } .p-0\\.5 { padding: 2px; }
+    .py-1 { padding-top: 4px; padding-bottom: 4px; }
+    .py-0\\.5 { padding-top: 2px; padding-bottom: 2px; }
+    .px-2\\.5 { padding-left: 10px; padding-right: 10px; }
+    .px-2 { padding-left: 8px; padding-right: 8px; }
+    .pb-2 { padding-bottom: 8px; } .pt-2 { padding-top: 8px; }
+    .border { border-width: 1px; border-color: var(--border); }
+    .border-t { border-top-width: 1px; border-color: var(--card-border); }
+    .border-b { border-bottom-width: 1px; border-color: var(--card-border); }
+    .border-\\[var\\(--border\\)\\] { border-color: var(--border); }
+    .border-\\[var\\(--card-border\\)\\] { border-color: var(--card-border); }
+    .rounded-lg { border-radius: 10px; } .rounded-md { border-radius: 6px; }
+    .rounded { border-radius: 4px; } .rounded-full { border-radius: 9999px; }
+    .divide-y > * + * { border-top-width: 1px; border-color: var(--card-border); }
+    .text-base { font-size: 16px; line-height: 22px; }
+    .text-sm { font-size: 14px; line-height: 20px; }
+    .text-xs { font-size: 12px; line-height: 17px; }
+    .text-\\[var\\(--foreground\\)\\] { color: var(--foreground); }
+    .text-\\[var\\(--muted-foreground\\)\\] { color: var(--muted-foreground); }
+    .text-\\[var\\(--primary-foreground\\)\\] { color: var(--primary-foreground); }
+    .hover\\:text-\\[var\\(--foreground\\)\\]:hover { color: var(--foreground); }
+    .font-bold { font-weight: 700; } .font-semibold { font-weight: 600; } .font-medium { font-weight: 500; }
+    .font-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    button { font: inherit; cursor: pointer; background: transparent; color: inherit; }
+    .bg-\\[var\\(--primary\\)\\] { background: var(--primary); color: var(--primary-foreground); }
+    h2 { margin: 0 0 4px; }
   </style>"""
-        if live_api_url
+        if (is_standalone or live_api_url)
         else ""
     )
 
@@ -829,13 +976,14 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
       }
 """ if is_standalone else "      const statsCard = '';"
 
+    external_style = '' if (is_standalone or live_api_url) else '<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>'
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{title_escaped}</title>
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  {external_style}
   {fallback_style}
 </head>
 <body class="{body_cls}">
@@ -935,7 +1083,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
           base: pal.neon,
           act: is5h ? g.five_hour : g.weekly,
           sec: is5h ? g.weekly : g.five_hour,
-          ok: !!ag.ok,
+          ok: !!(ag.ok && (g.five_hour || g.weekly)),
           err: ag.error,
           allowed: true
         }},
@@ -946,7 +1094,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
           base: pal.opus,
           act: is5h ? c.five_hour : c.weekly,
           sec: is5h ? c.weekly : c.five_hour,
-          ok: !!ag.ok,
+          ok: !!(ag.ok && (c.five_hour || c.weekly)),
           err: ag.error,
           allowed: true
         }},
@@ -957,7 +1105,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
           base: pal.codex,
           act: is5h ? x.five_hour : x.weekly,
           sec: is5h ? x.weekly : x.five_hour,
-          ok: !!cx.ok,
+          ok: !!(cx.ok && (x.five_hour || x.weekly)),
           err: cx.error,
           allowed: x.ordinary_usage_allowed !== false
         }}
@@ -980,8 +1128,8 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
         const pct = item.act ? item.act.remaining_pct : null;
         const secPct = item.sec ? item.sec.remaining_pct : null;
         const col = ringColor(item.base, pct, item.ok, item.allowed);
-        const cd = item.act && item.act.reset_iso ? fmtCountdown(item.act.reset_iso) : '满额';
-        const subText = item.ok ? `${{secLabel}} ${{fmtIntPct(secPct)}} · ${{cd}}` : (item.err ? `异常: ${{item.err}}` : '读取失败');
+        const cd = item.act && item.act.reset_iso ? fmtCountdown(item.act.reset_iso) : (item.act && item.act.countdown ? item.act.countdown : '满额');
+        const subText = item.ok ? `${{secLabel}} ${{fmtIntPct(secPct)}} · ${{cd}}` : (item.err ? `异常: ${{item.err}}` : '未就绪');
         return `
           <div class="flex items-center justify-between gap-3 py-1">
             <div class="flex items-center gap-2 min-w-0">
@@ -1042,7 +1190,7 @@ def render_html(snap: dict[str, Any], *, mode: str = "inline", live_api_url: str
 
         <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)] font-mono">
           <span>高难 ${{esc(highRec)}} · 低难 ${{esc(lowModel)}}${{credits > 0 ? ` · 券×${{esc(credits)}}` : ''}}</span>
-          <span>${{esc(timeStr)}} · 按官方桶</span>
+          <span>${{esc(timeStr)}} · ${{(ag.source === 'api_budget' || cx.source === 'api_budget') ? '含 API 预算' : '按官方桶'}}</span>
         </div>
         ${{statsCard}}
       `;

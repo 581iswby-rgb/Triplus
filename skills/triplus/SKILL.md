@@ -222,5 +222,6 @@ triplus claude \
 2. **先探针，后铺开（Probe-First）**：涉及 OS 机制、外部 CLI 或未验证接口时，先用一条最小只读命令钉死事实，再派发完整实现，避免整轮返工。
 3. **派发自带紧凑 Context Pack**：调用 `triplus claude` / `triplus codex` 时优先传 `--files path:start-end`、`--diff` / `--staged` 与 `--context-budget 24000`（自动限制在 `--workdir` 内，防符号链接越界），让下游直奔目标行段，避免重复全仓搜索。
 4. **复用缓存 + 长文锁块**：同一子任务优先 `--resume <thread_id>` 复用 prompt cache；独立只读查询合并在同一轮并发执行；调用 `triplus gemini --task-type writing` 精修含数据表或代码块的长文档时加 `--lock-blocks`，自动以占位符锁定表/代码块并在返回后逐字节还原与校验完整性。
-5. **用实测数据持续调优**：定期执行 `triplus stats [--days 7] [--limit 100] [--json]` 或打开 `triplus dashboard` 查看 `runs.jsonl` 的 token 消耗（含 `cache_read_tokens`）、缓存命中率、高阶模型占比与 Codex 返工率。
+5. **用实测数据持续调优**：定期执行 `triplus stats [--days 7] [--limit 100] [--json]` 或打开 `triplus app` / `triplus dashboard` 查看 `runs.jsonl` 的 token 消耗（含 `cache_read_tokens` / `cache_read_input_tokens`）、缓存命中率、高阶模型占比与 Codex 返工率。
 6. **短效额度缓存与视觉/输出控制**：`triplus route` 与 `triplus gemini --check-quota` 默认复用 60 秒本地额度快照（需强刷时传 `triplus route --fresh`）；视觉任务调用 `gpt-6.1-terra` 时通过 `triplus codex --image <path>`（可重复）附图，无头执行可配合 `--verbosity low --reasoning-summary concise` 压减多余输出 token。
+7. **全量模型与 API / 原生工作台协同**：`triplus models --refresh` 动态纳管 `agy`（含企业版 `Argon` / `3.x Flash` / `3.1 Pro` 及自定义模型）、`codex`（含 `gpt-reserve` / `codex-auto-review` 及 `--oss` 本地模型）与已连接直连 API（Gemini / Anthropic / OpenAI / 自定义兼容接口）全部模型；API 密钥通过 `triplus auth set <provider>` 或原生工作台 `triplus app`（macOS `TriplusHUD.app` 原生 `WKWebView` 主窗口 / Windows 托盘与浏览器）存入系统钥匙串或 DPAPI，未安装 CLI 的纯 API 用户亦可使用三族协同与 API Token 预算同心圆环。

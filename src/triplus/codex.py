@@ -22,7 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_CONFIG, find_codex_binary, load_config, resolve_telemetry_path
-from .routing import is_codex_downweighted
+from .catalog import cached_model
+from .providers import MODEL_SLUG, available_provider, call_openai_api, provider_config, validate_api_base_url
+from .secrets import get_api_key
+from .routing import EFFORT_LADDER, is_codex_downweighted
 from .stats import normalize_usage
 from .security import (
     append_jsonl_locked,
@@ -236,27 +239,44 @@ def run_codex_task(
     cfg: dict[str, Any] | None = None,
     telemetry_override: str | None = None,
     codex_bin: str | None = None,
+    backend: str = "auto",
+    oss_provider: str | None = None,
+    api_provider: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     loaded = cfg if cfg is not None else load_config()
     ecfg = loaded.get("executor") or {}
-    allowed_models: dict[str, list[str]] = ecfg.get("allowed_models") or DEFAULT_CONFIG["executor"]["allowed_models"]
+    allowed_models: dict[str, list[str]] = ecfg.get("allowed_models", DEFAULT_CONFIG["executor"]["allowed_models"])
     default_efforts: dict[str, str] = ecfg.get("default_effort_by_model") or DEFAULT_CONFIG["executor"]["default_effort_by_model"]
     extra_forbidden = ecfg.get("forbidden_paths") or []
     downweighted, model_weight = is_codex_downweighted(model, loaded)
 
-    # 1. Model allowlist check
-    if model not in allowed_models:
-        return 2, {
-            "ok": False,
-            "error": f"策略拦截：模型 '{model}' 不在当前配置白名单内。允许的模型: {sorted(allowed_models.keys())}",
-        }
+    if backend not in ("auto", "cli", "api") or oss_provider not in (None, "ollama", "lmstudio"):
+        return 2, {"ok": False, "error": "无效的 backend 或 oss_provider"}
+    if backend == "api" and oss_provider:
+        return 2, {"ok": False, "error": "--oss 只能用于 Codex CLI"}
+    resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
+    prefer = loaded.get("api", {}).get("prefer_mode", "auto")
+    try_api = backend == "api" or (backend == "auto" and not oss_provider and not resume_thread_id and prefer != "cli"
+                                  and (prefer == "api" or not resolved_codex))
+    provider = available_provider("codex", loaded, preferred=api_provider) if try_api else None
+    if backend == "api" and not provider:
+        return 1, {"ok": False, "error": "请配置 OpenAI 或兼容接口"}
+    if not MODEL_SLUG.fullmatch(model) and (provider or model not in allowed_models):
+        return 2, {"ok": False, "error": "无效的模型 ID"}
+    supported = allowed_models.get(model)
+    if provider:
+        supported = EFFORT_LADDER
+    elif (supported is None and ecfg.get("allow_discovered_models", True)
+          and set(allowed_models) == set(DEFAULT_CONFIG["executor"]["allowed_models"])):
+        entry = cached_model(model, ["codex"], loaded)
+        if oss_provider or entry:
+            supported = (entry or {}).get("efforts") or EFFORT_LADDER
+    if supported is None:
+        return 2, {"ok": False, "error": f"策略拦截：模型 '{model}' 不在当前配置白名单内。允许的模型: {sorted(allowed_models)}"}
 
-    chosen_effort = effort or default_efforts.get(model, "medium")
-    if chosen_effort not in set(allowed_models[model]):
-        return 2, {
-            "ok": False,
-            "error": f"无效的 effort '{chosen_effort}'（{model} 支持: {sorted(allowed_models[model])}）",
-        }
+    chosen_effort = effort or default_efforts.get(model, "medium" if "medium" in supported else next(iter(supported), "medium"))
+    if chosen_effort not in supported:
+        return 2, {"ok": False, "error": f"无效的 effort '{chosen_effort}'（{model} 支持: {sorted(supported)}）"}
 
     chosen_verbosity = verbosity if verbosity is not None else ecfg.get("default_verbosity")
     chosen_summary = reasoning_summary if reasoning_summary is not None else ecfg.get("default_reasoning_summary")
@@ -314,11 +334,36 @@ def run_codex_task(
         except ValueError as exc:
             return 2, {"ok": False, "error": str(exc)}
 
-    resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
+    eff_timeout = int(timeout if timeout is not None else ecfg.get("timeout_seconds", 600))
+    if provider:
+        if resume_thread_id:
+            return 2, {"ok": False, "error": "API 无法续接 Codex CLI thread_id"}
+        info = provider_config(loaded, provider)
+        if (model in DEFAULT_CONFIG["executor"]["allowed_models"]
+                and (provider == "custom_openai" or info["base_url"].rstrip("/") in
+                     ("https://api.openai.com", "https://api.openai.com/v1"))):
+            model = info["default_model"] or model
+        if not MODEL_SLUG.fullmatch(model):
+            return 2, {"ok": False, "error": "无效的 API 模型 ID"}
+        rc, result = call_openai_api(prompt=prompt, model=model, effort=chosen_effort, images=resolved_images,
+                                     api_key=get_api_key(provider)[0] or "", provider_name=provider,
+                                     base_url=info["base_url"], timeout=eff_timeout)
+        result.update(backend="api", provider=provider, model=model, mode="api", effort=chosen_effort,
+                      exit_code=rc, sandbox=chosen_sandbox, workdir=str(resolved_wd), thread_id=None,
+                      last_message=result.get("response", ""), file_changes=dict(added=[], modified=[], deleted=[]),
+                      git=None, event_count=0, errors=[result["error"]] if rc else [], stderr_tail=[],
+                      warnings=["直接 API 模式仅返回模型回复，不执行本地 Shell 工具或修改文件。"])
+        result.setdefault("duration_seconds", 0)
+        result["usage"] = normalize_usage(result.get("usage"))
+        path = resolve_telemetry_path(loaded, telemetry_override)
+        if path:
+            append_jsonl_locked(path, dict(ts=dt.datetime.now(dt.timezone.utc).isoformat(), role="codex-executor",
+                backend="api", mode="api", provider=provider, model=model, effort=chosen_effort, ok=not rc,
+                duration_seconds=result["duration_seconds"], usage=result["usage"]),
+                max_entries=int((loaded.get("telemetry") or {}).get("max_entries", 500)))
+        return rc, result
     if not resolved_codex:
         return 1, {"ok": False, "error": "未找到 Codex CLI 可执行文件"}
-
-    eff_timeout = int(timeout if timeout is not None else ecfg.get("timeout_seconds", 600))
 
     # 5. Fast two-stage pre-run snapshot
     before_meta, before_capped = snapshot_metadata(resolved_wd)
@@ -375,6 +420,9 @@ def run_codex_task(
             if ephemeral:
                 cmd.append("--ephemeral")
 
+        if oss_provider:
+            # --oss belongs to exec, before the optional resume subcommand.
+            cmd[2:2] = ["--oss", "--local-provider", oss_provider]
         if chosen_verbosity is not None:
             cmd.extend(["--verbosity", chosen_verbosity])
         if chosen_summary is not None:
@@ -395,8 +443,23 @@ def run_codex_task(
                         or not all(safe.fullmatch(str(arg)) for arg in cmd)):
                     return 2, {"ok": False, "error": "安全拦截：Codex 批处理参数不安全，请使用原生 codex.exe。"}
 
+        env = os.environ.copy()
+        if "OPENAI_API_KEY" not in env and not oss_provider:
+            key = get_api_key("openai")[0]
+            if key:
+                env["OPENAI_API_KEY"] = key
+        if env.get("OPENAI_API_KEY") and not oss_provider:
+            base = provider_config(loaded, "openai")["base_url"]
+            if base != DEFAULT_CONFIG["api"]["openai"]["base_url"]:
+                env["OPENAI_BASE_URL"] = base
+            if "OPENAI_BASE_URL" in env:
+                try:
+                    env["OPENAI_BASE_URL"] = validate_api_base_url(env["OPENAI_BASE_URL"])
+                except ValueError as exc:
+                    return 2, {"ok": False, "error": str(exc)}
         proc = subprocess.run(
             cmd,
+            env=env,
             input=prompt,
             cwd=str(resolved_wd),
             capture_output=True,
@@ -454,6 +517,7 @@ def run_codex_task(
     result: dict[str, Any] = {
         "ok": ok,
         "exit_code": proc.returncode,
+        "backend": "cli",
         "mode": "resume" if resume_thread_id else "exec",
         "model": model,
         "effort": chosen_effort,

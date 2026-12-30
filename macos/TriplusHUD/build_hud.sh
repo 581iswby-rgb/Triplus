@@ -49,13 +49,18 @@ cat > "$OUT_APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>1.2.0</string>
   <key>CFBundleVersion</key>
-  <string>4</string>
+  <string>5</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
 PLIST
@@ -73,7 +78,7 @@ cat > "$APPEX/Contents/Info.plist" <<'PLIST'
   <key>CFBundleDisplayName</key><string>Triplus</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>1.2.0</string>
-  <key>CFBundleVersion</key><string>4</string>
+  <key>CFBundleVersion</key><string>5</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSExtension</key>
@@ -111,7 +116,7 @@ flags=(-O -parse-as-library -warnings-as-errors -target "$(uname -m)-apple-macos
 swiftc "${flags[@]}" -application-extension -D WIDGET_EXTENSION "$WIDGET_SRC" \
   -Xlinker -e -Xlinker _NSExtensionMain \
   -o "$APPEX/Contents/MacOS/TriplusWidgetExtension"
-swiftc "${flags[@]}" -framework AppKit -framework Combine "$SRC" "$WIDGET_SRC" \
+swiftc "${flags[@]}" -framework AppKit -framework WebKit -framework Combine "$SRC" "$WIDGET_SRC" \
   -o "$OUT_APP/Contents/MacOS/TriplusHUD"
 
 codesign --force --sign "$IDENTITY" --entitlements "$BUILD_TMP/widget.entitlements" "$APPEX"

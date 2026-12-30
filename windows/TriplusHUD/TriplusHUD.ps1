@@ -295,7 +295,7 @@ function Update-Hud {
     $labels = @()
     for ($i = 0; $i -lt 3; $i++) {
         $group = $groups[$i]
-        $ok = if ($i -eq 2) { $snap.codex.ok } else { $snap.antigravity.ok }
+        $ok = ($null -ne $group) -and $(if ($i -eq 2) { $snap.codex.ok } else { $snap.antigravity.ok })
         $active = if ($state.week) { $group.weekly } else { $group.five_hour }
         $secondary = if ($state.week) { $group.five_hour } else { $group.weekly }
         $prefix = if ($state.week) { '5h' } else { '周' }
@@ -571,8 +571,34 @@ function Update-Appearance {
     Update-Hud
 }
 
+function Open-Studio {
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new()
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+        $psi.EnvironmentVariables['PYTHONUTF8'] = '1'
+        $python = $env:TRIPLUS_HUD_PYTHON
+        if (!$python) { $python = (Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
+        if ($python -and (Test-Path -LiteralPath (Join-Path $source 'triplus\__main__.py'))) {
+            $psi.FileName = $python
+            $psi.WorkingDirectory = $source
+            $psi.EnvironmentVariables['PYTHONPATH'] = $source
+            $psi.Arguments = '-m triplus app --browser'
+        } else {
+            $psi.FileName = (Get-Command triplus.exe -CommandType Application | Select-Object -First 1).Source
+            $psi.Arguments = 'app --browser'
+        }
+        $proc = [Diagnostics.Process]::Start($psi)
+        if ($proc) { $proc.Dispose() }
+    } catch { Write-Warning '无法打开 Triplus 工作台。' }
+}
+
 function Initialize-Tray {
     $script:menu = [Windows.Forms.ContextMenuStrip]::new()
+    $studio = $menu.Items.Add('打开 Triplus 工作台…')
+    $studio.add_Click({ Open-Studio })
+    [void]$menu.Items.Add([Windows.Forms.ToolStripSeparator]::new())
     $toggle = $menu.Items.Add('显示 / 隐藏浮窗')
     $toggle.add_Click({ Toggle-Window })
     $refreshItem = $menu.Items.Add('立即刷新')

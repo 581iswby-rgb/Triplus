@@ -10,12 +10,17 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
+from .catalog import cached_model
+from .providers import (MODEL_SLUG, available_provider, call_anthropic_api, call_gemini_api,
+                        call_openai_api, provider_config)
+from .secrets import get_api_key
 from .stats import normalize_usage
 from .config import DEFAULT_CONFIG, find_agy_binary, find_gemini_binary, load_config, resolve_telemetry_path
 from .gemini_cli import (
@@ -50,6 +55,11 @@ CLAUDE_SHORTHANDS: dict[str, str] = {
 }
 
 GEMINI_SHORTHANDS: dict[str, tuple[str, str | None]] = {
+    "argon": ("gemini-4-argon", None),
+    "3.8-flash": ("gemini-3-8-flash", None),
+    "3.7-flash": ("gemini-3-7-flash", None),
+    "3.6-flash": ("gemini-3-6-flash", None),
+    "3.1-pro": ("gemini-3-1-pro", None),
     "neon": ("gemini-4-neon", None),
     "4-neon": ("gemini-4-neon", None),
     "gemini-4-neon": ("gemini-4-neon", None),
@@ -168,7 +178,27 @@ def build_gemini_prompt(
     return _truncate_prompt("\n".join(parts), max_chars)
 
 
-def resolve_claude_model(*, model: str | None, effort: str | None, rcfg: dict[str, Any]) -> tuple[str, str, str]:
+def _dynamic_model(mid, backend, settings):
+    return MODEL_SLUG.fullmatch(mid) and (
+        backend == "api" or mid.startswith("gemini-api://") or
+        (settings.get("allow_discovered_models", True) and cached_model(mid, ("agy", "api")))
+    )
+
+
+def _api_fallback(error, stderr):
+    return classify_agy_fallback_reason(error_text=error, stderr_tail=stderr) or re.search(
+        r"\b(?:401|403|unauthenticated|unauthorized|authentication|login)\b|sign in|未登录|认证失败",
+        " ".join(map(str, [error, *stderr])), re.I)
+
+
+def _api_model(raw, family, section, info, writing=False):
+    known = DEFAULT_CONFIG[section]["families"]
+    if raw and family not in known:
+        return raw.removeprefix("gemini-api://")
+    return (info.get("writing_model") if writing else None) or info["default_model"]
+
+
+def resolve_claude_model(*, model: str | None, effort: str | None, rcfg: dict[str, Any], backend: str = "auto") -> tuple[str, str, str]:
     families = rcfg.get("families") or DEFAULT_CONFIG["reviewer"]["families"]
     legacy_map = rcfg.get("models_by_effort") or {
         "low": "claude-opus-5-5-low",
@@ -193,6 +223,8 @@ def resolve_claude_model(*, model: str | None, effort: str | None, rcfg: dict[st
             if chosen_eff not in mmap:
                 raise ValueError(f"无效的 effort '{chosen_eff}'（{fam_key} 允许值: {sorted(mmap)}）")
             return fam_key, chosen_eff, str(mmap[chosen_eff])
+        if _dynamic_model(raw, backend, rcfg):
+            return raw, effort or default_effort, raw
         raise ValueError(f"无效的 Claude 模型 '{model}'。可用族: {sorted(families)}（简写: opus / sonnet）")
 
     chosen_eff = effort or default_effort
@@ -204,7 +236,7 @@ def resolve_claude_model(*, model: str | None, effort: str | None, rcfg: dict[st
     raise ValueError(f"无效的 effort '{chosen_eff}'，允许值: {sorted(legacy_map)}")
 
 
-def resolve_gemini_model(*, model: str | None, effort: str | None, task_type: str, cfg: dict[str, Any]) -> tuple[str, str, str]:
+def resolve_gemini_model(*, model: str | None, effort: str | None, task_type: str, cfg: dict[str, Any], backend: str = "auto") -> tuple[str, str, str]:
     gcfg = cfg.get("gemini") or DEFAULT_CONFIG["gemini"]
     families = gcfg.get("families") or DEFAULT_CONFIG["gemini"]["families"]
     default_effort = str(gcfg.get("default_effort", "medium"))
@@ -216,6 +248,8 @@ def resolve_gemini_model(*, model: str | None, effort: str | None, task_type: st
             return exact[raw][0], exact[raw][1], raw
         fam, fixed_eff = GEMINI_SHORTHANDS.get(raw.lower(), (raw, None))
         if fam not in families:
+            if _dynamic_model(raw, backend, gcfg):
+                return raw, effort or default_effort, raw
             raise ValueError(f"未知的 Gemini 模型 '{model}'。可用族: {sorted(families)}（简写: neon/carbon/helium/hydrogen/orchestrator-neon/orchestrator-carbon）")
         mmap = families[fam].get("models_by_effort") or {}
         chosen_eff = fixed_eff or effort or default_effort
@@ -316,8 +350,16 @@ def invoke_agy(
             if win_cmdline_clamped:
                 was_truncated = True
 
+        env = os.environ.copy()
+        if "GEMINI_API_KEY" not in env:
+            key = get_api_key("gemini")[0]
+            if key:
+                env["GEMINI_API_KEY"] = key
+        if any(env.get(var) and env[var] in full_prompt for var in
+               ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "TRIPLUS_CUSTOM_API_KEY")):
+            return 2, {"ok": False, "error": "提示或上下文包含 API 密钥，已阻止传入命令行"}
         proc = subprocess.run(
-            cmd,
+            cmd, env=env,
             cwd=resolved_workdir,
             capture_output=True,
             text=True,
@@ -372,6 +414,8 @@ def run_opus_review(
     *,
     prompt: str,
     stage: str = "kickoff",
+    backend: str = "auto",
+    api_provider: str | None = None,
     effort: str | None = None,
     model: str | None = None,
     context_text: str | None = None,
@@ -387,8 +431,22 @@ def run_opus_review(
 
     loaded = cfg if cfg is not None else load_config()
     rcfg = loaded.get("reviewer") or {}
+    if backend not in ALLOWED_GEMINI_BACKENDS:
+        return 2, {"ok": False, "error": "无效的 backend"}
+    prefer = loaded.get("api", {}).get("prefer_mode", "auto")
+    auto_api = backend == "auto" and prefer != "cli" and not conversation_id
+    binary = agy_bin if agy_bin is not None else find_agy_binary(loaded)
+    provider = None
+    if backend == "api" or (auto_api and (prefer == "api" or not binary)):
+        provider = available_provider("claude", loaded, preferred=api_provider)
+    if backend == "api" and not provider:
+        return 1, {"ok": False, "error": "请配置 Anthropic 或兼容接口"}
     try:
-        chosen_family, chosen_effort, model_id = resolve_claude_model(model=model, effort=effort, rcfg=rcfg)
+        if workdir is not None:
+            validate_workdir_path(workdir, extra_forbidden=loaded.get("executor", {}).get("forbidden_paths", []))
+        chosen_family, chosen_effort, model_id = resolve_claude_model(
+            model=None if backend == "gemini-cli" else model, effort=effort, rcfg=rcfg,
+            backend="api" if provider else backend)
     except ValueError as exc:
         return 2, {"ok": False, "error": str(exc)}
 
@@ -396,27 +454,51 @@ def run_opus_review(
     max_chars = int(rcfg.get("max_prompt_chars", 64000))
     full_prompt, was_truncated = build_prompt(stage, prompt, context_text, max_chars=max_chars)
     fallback_hint = f"可使用 Antigravity 原生 swarm 工具（model='{model_id}'）执行只读审阅。"
+    actual_backend = "agy"
+    if backend == "gemini-cli":
+        actual_backend = chosen_family = "gemini-cli"
+        if model and not MODEL_SLUG.fullmatch(model):
+            return 2, dict(ok=False, error="无效的 CLI 模型")
+        irc, raw = invoke_gemini_cli(full_prompt=full_prompt + "\n" + json.dumps(REVIEW_SCHEMA),
+            was_truncated=was_truncated, max_chars=max_chars, mode="plan", allow_yolo=False,
+            cli_model=model, timeout_seconds=eff_timeout, workdir=workdir, session_id=conversation_id,
+            loaded_cfg=loaded)
+        if irc:
+            return irc, raw
+        parsed = raw["parsed"]
+        model_id = parsed.get("model") or model or "gemini-cli"
+        raw["parsed_outer"] = dict(parsed, status="SUCCESS" if not parsed.get("errors") else "ERROR",
+                                   conversation_id=parsed.get("session_id"))
+    elif not provider:
+        irc, raw = invoke_agy(model_id=model_id, full_prompt=full_prompt, was_truncated=was_truncated,
+            max_chars=max_chars, mode="plan", timeout_seconds=eff_timeout, workdir=workdir,
+            conversation_id=conversation_id, loaded_cfg=loaded, agy_bin=binary or "",
+            json_schema=REVIEW_SCHEMA, fallback_hint=fallback_hint)
+        parsed = raw.get("parsed_outer") or {}
+        if (auto_api and irc != 2 and (irc or raw["exit_code"] or parsed.get("status") != "SUCCESS")
+                and _api_fallback(parsed.get("error") or raw.get("error"), raw.get("stderr_tail", []))):
+            provider = available_provider("claude", loaded, preferred=api_provider)
+        if irc and not provider:
+            raw.update(family=chosen_family, effort=chosen_effort, stage=stage)
+            return irc, raw
 
-    irc, raw = invoke_agy(
-        model_id=model_id,
-        full_prompt=full_prompt,
-        was_truncated=was_truncated,
-        max_chars=max_chars,
-        mode="plan",
-        timeout_seconds=eff_timeout,
-        workdir=workdir,
-        conversation_id=conversation_id,
-        loaded_cfg=loaded,
-        agy_bin=agy_bin,
-        json_schema=REVIEW_SCHEMA,
-        fallback_hint=fallback_hint,
-    )
-    if irc != 0:
-        raw.setdefault("family", chosen_family)
-        raw.setdefault("effort", chosen_effort)
-        raw.setdefault("stage", stage)
-        return irc, raw
-
+    if provider:
+        if conversation_id:
+            return 2, dict(ok=False, error="API 无法续接 conversation_id")
+        actual_backend = "api"
+        info = provider_config(loaded, provider)
+        model_id = _api_model(model, chosen_family, "reviewer", info)
+        if not MODEL_SLUG.fullmatch(model_id):
+            return 2, dict(ok=False, error="请配置有效的 API 模型")
+        params = dict(prompt=full_prompt, model=model_id, api_key=get_api_key(provider)[0] or "",
+                      base_url=info["base_url"], effort=chosen_effort, json_schema=REVIEW_SCHEMA, timeout=eff_timeout)
+        if provider == "custom_openai":
+            irc, parsed = call_openai_api(**params, provider_name=provider)
+        else:
+            irc, parsed = call_anthropic_api(**params)
+        raw = dict(exit_code=irc, parsed_outer=dict(parsed, status="ERROR" if irc else "SUCCESS"),
+                   duration_seconds=parsed.get("duration_seconds", 0), stderr_tail=[],
+                   warnings=["审核上下文已截断"] if was_truncated else [])
     parsed_outer = raw["parsed_outer"]
     review_obj: dict[str, Any] | None = None
     if isinstance(parsed_outer, dict):
@@ -424,14 +506,17 @@ def run_opus_review(
             review_obj = parsed_outer["structured_output"]
         elif isinstance(parsed_outer.get("response"), str):
             try:
-                cand = json.loads(parsed_outer["response"])
+                cand = json.loads(re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", parsed_outer["response"], flags=re.I))
                 if isinstance(cand, dict):
                     review_obj = cand
             except json.JSONDecodeError:
                 review_obj = None
 
     ok = raw["exit_code"] == 0 and isinstance(parsed_outer, dict) and parsed_outer.get("status") == "SUCCESS" and isinstance(review_obj, dict)
+    if actual_backend != "agy" and ok and review_obj.get("verdict") not in ("approved", "revise", "block"):
+        ok = False
     result: dict[str, Any] = {
+        "backend": actual_backend, "provider": provider,
         "ok": ok,
         "exit_code": raw["exit_code"],
         "family": chosen_family,
@@ -448,7 +533,10 @@ def run_opus_review(
     }
     if not ok:
         result["error"] = (parsed_outer or {}).get("error") or (raw["stderr_tail"][-1] if raw["stderr_tail"] else None) or f"agy 返回状态异常（rc={raw['exit_code']}）"
-        result["fallback_hint"] = fallback_hint
+        if provider:
+            result["error"] = (parsed_outer or {}).get("error") or "API 未返回有效的审核 verdict"
+        else:
+            result["fallback_hint"] = fallback_hint
 
     t_path = resolve_telemetry_path(loaded, telemetry_override)
     if t_path is not None:
@@ -456,12 +544,13 @@ def run_opus_review(
             t_path,
             {
                 "ts": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+                "backend": actual_backend, "provider": provider,
                 "role": "opus-reviewer" if chosen_family == "claude-opus-5-5" else "claude-reviewer",
                 "model": model_id,
                 "effort": chosen_effort,
                 "stage": stage,
                 "ok": ok,
-                "verdict": (review_obj or {}).get("verdict"),
+                "verdict": (review_obj or {}).get("verdict") if ok else None,
                 "duration_seconds": result["duration_seconds"],
                 "conversation_id": result["conversation_id"],
                 "resumed": bool(conversation_id),
@@ -508,12 +597,19 @@ def run_gemini_task(
     except ValueError as exc:
         return 2, {"ok": False, "error": str(exc)}
 
+    prefer = loaded.get("api", {}).get("prefer_mode", "auto")
+    resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
+    resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
+    auto_api = backend == "auto" and prefer != "cli" and not conversation_id
+    cli_available = resolved_gemini and fcfg.get("enabled", True)
+    if auto_api and (prefer == "api" or (not resolved_agy and not cli_available)) and get_api_key("gemini")[0]:
+        backend = "api"
     eff_cli_model = cli_model
     replaced_agy_model: str | None = None
     if backend == "gemini-cli":
         try:
             family, chosen_effort, model_id = resolve_gemini_model(
-                model=model, effort=effort, task_type=norm_task, cfg=loaded
+                model=model, effort=effort, task_type=norm_task, cfg=loaded, backend=backend
             )
             replaced_agy_model = model_id
         except ValueError as exc:
@@ -527,7 +623,7 @@ def run_gemini_task(
     else:
         try:
             family, chosen_effort, model_id = resolve_gemini_model(
-                model=model, effort=effort, task_type=norm_task, cfg=loaded
+                model=model, effort=effort, task_type=norm_task, cfg=loaded, backend=backend
             )
             replaced_agy_model = model_id
         except ValueError as exc:
@@ -566,6 +662,34 @@ def run_gemini_task(
                 payload,
                 max_entries=int((loaded.get("telemetry") or {}).get("max_entries", 500)),
             )
+
+    def _run_api():
+        if conversation_id:
+            return 2, dict(ok=False, error="API 无法续接 conversation_id")
+        if workdir is not None:
+            try:
+                validate_workdir_path(workdir, extra_forbidden=loaded.get("executor", {}).get("forbidden_paths", []))
+            except ValueError as exc:
+                return 2, dict(ok=False, error=str(exc))
+        key = get_api_key("gemini")[0]
+        if not key:
+            return 1, dict(ok=False, error="请配置 Gemini API 密钥")
+        info = provider_config(loaded, "gemini")
+        mid = _api_model(model, family, "gemini", info, norm_task == "writing")
+        rc, result = call_gemini_api(prompt=full_prompt, model=mid, api_key=key, base_url=info["base_url"],
+                                     effort=chosen_effort, timeout=eff_timeout)
+        result.update(backend="api", provider="gemini", family=family, model=mid, effort=chosen_effort,
+                      exit_code=rc, mode=mode, task_type=norm_task, conversation_id=None, stderr_tail=[],
+                      warnings=["输入上下文已截断"] if was_truncated else [])
+        result.setdefault("duration_seconds", 0)
+        result["usage"] = normalize_usage(result.get("usage"))
+        _record_telemetry(dict(ts=dt.datetime.now(dt.timezone.utc).isoformat(), role="gemini-worker",
+            backend="api", provider="gemini", model=mid, effort=chosen_effort, task_type=norm_task,
+            ok=not rc, duration_seconds=result["duration_seconds"], usage=result["usage"]))
+        return rc, restore(result)
+
+    if backend == "api":
+        return _run_api()
 
     def _run_via_gemini_cli(
         *,
@@ -669,11 +793,8 @@ def run_gemini_task(
     replaces = set(fcfg.get("replaces_families", ["gemini-4-neon"]))
     writing_on_exhausted = bool(fcfg.get("writing_fallback_on_exhausted", True))
     fb_enabled = bool(fcfg.get("enabled", True))
-    resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
-    resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
-
     use_check_quota = bool(fcfg.get("auto_check_quota", False)) if check_quota is None else bool(check_quota)
-    if backend == "auto" and use_check_quota and fb_enabled and resolved_gemini:
+    if backend == "auto" and use_check_quota and (cli_available or (auto_api and get_api_key("gemini")[0])):
         from .quota import _min_pct, fetch_antigravity_quota
 
         if agy_bin is None:
@@ -709,6 +830,8 @@ def run_gemini_task(
             elif gem_pct is not None and gem_pct <= 0:
                 pre_reason = "quota_exhausted (0.0%)"
 
+        if not cli_available and auto_api and (not ag_ok or gem_pct == 0):
+            return _run_api()
         if pre_reason:
             if conversation_id:
                 return 2, {
@@ -752,6 +875,10 @@ def run_gemini_task(
         raw.setdefault("family", family)
         raw.setdefault("effort", chosen_effort)
         raw.setdefault("task_type", norm_task)
+        if (irc != 2 and auto_api and (not cli_available or not eligible_runtime_fb)
+                and (not resolved_agy or _api_fallback(raw.get("error"), raw.get("stderr_tail", [])))
+                and get_api_key("gemini")[0]):
+            return _run_api()
         if backend == "auto" and fb_enabled and eligible_runtime_fb and not resolved_agy:
             if conversation_id:
                 raw.setdefault("warnings", []).append(
@@ -776,6 +903,10 @@ def run_gemini_task(
             or f"agy 返回状态异常（rc={raw['exit_code']}）"
         )
     )
+
+    if (not ok and auto_api and (not cli_available or not eligible_runtime_fb)
+            and _api_fallback(agy_error, raw["stderr_tail"]) and get_api_key("gemini")[0]):
+        return _run_api()
 
     if not ok and backend == "auto" and fb_enabled and eligible_runtime_fb:
         fb_reason = classify_agy_fallback_reason(error_text=agy_error, stderr_tail=raw["stderr_tail"])
