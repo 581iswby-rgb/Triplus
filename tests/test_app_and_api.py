@@ -31,12 +31,16 @@ class Isolated(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+        self.state = self.root / "state"
+        self.work = self.root / "work"
+        self.state.mkdir()
+        self.work.mkdir()
         self.cfg = copy.deepcopy(config.DEFAULT_CONFIG)
-        self.log = self.root / "runs.jsonl"
-        self.cache = self.root / "models-cache.json"
-        self.store = self.root / "credentials.json"
-        self.path = self.root / "config.json"
-        env = patch.dict(os.environ, TRIPLUS_STATE_DIR=str(self.root), TRIPLUS_CONFIG=str(self.path),
+        self.log = self.state / "runs.jsonl"
+        self.cache = self.state / "models-cache.json"
+        self.store = self.state / "credentials.json"
+        self.path = self.state / "config.json"
+        env = patch.dict(os.environ, TRIPLUS_STATE_DIR=str(self.state), TRIPLUS_CONFIG=str(self.path),
                          TRIPLUS_MODELS_CACHE_FILE=str(self.cache), TRIPLUS_QUOTA_CACHE_FILE="",
                          TRIPLUS_WIDGET_CACHE_FILE="", TRIPLUS_SECRETS_FILE=str(self.store))
         env.start()
@@ -93,7 +97,7 @@ class Credentials(Isolated):
         with patch.object(sys, "platform", "win32"), patch("subprocess.run") as run:
             run.side_effect = [subprocess.CompletedProcess([], 0, value, "") for value in ("cipher", KEY)]
             secrets.set_api_key("openai", KEY)
-            self.assertNotIn(KEY, (self.root / "credentials.dpapi.json").read_text(encoding="utf-8"))
+            self.assertNotIn(KEY, (self.state / "credentials.dpapi.json").read_text(encoding="utf-8"))
             self.assertEqual(secrets.get_api_key("openai"), (KEY, "dpapi"))
             self.assertEqual([c.kwargs["input"] for c in run.call_args_list], [KEY, "cipher"])
             for c in run.call_args_list:
@@ -335,7 +339,7 @@ class Execution(Isolated):
         self.assertEqual((rc, out["backend"]), (0, "api"))
 
     def test_codex_cli_allowlist_and_oss(self):
-        kwargs = dict(prompt="x", workdir=self.root, cfg=self.cfg, codex_bin="codex", backend="cli")
+        kwargs = dict(prompt="x", workdir=self.work, cfg=self.cfg, codex_bin="codex", backend="cli")
         secrets.set_api_key("openai", KEY)
         config.write_private_json(self.cache, dict(codex=[dict(id="gpt-discovered")]))
         with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run, \
@@ -355,7 +359,7 @@ class Execution(Isolated):
     def test_codex_api_fallback(self):
         os.environ["OPENAI_API_KEY"] = KEY
         with patch.object(codex, "call_openai_api", return_value=(0, dict(ok=True, response="ok"))) as call:
-            rc, out = codex.run_codex_task(prompt="x", model="gpt-6.1-sol", workdir=self.root, codex_bin="")
+            rc, out = codex.run_codex_task(prompt="x", model="gpt-6.1-sol", workdir=self.work, codex_bin="")
             self.assertEqual(rc, 0, out)
             self.assertEqual(call.call_args.kwargs["model"], self.cfg["api"]["openai"]["default_model"])
             self.assertEqual(out["file_changes"], dict(added=[], modified=[], deleted=[]))
@@ -365,7 +369,7 @@ class Execution(Isolated):
     def test_custom_loopback_without_key(self):
         self.cfg["api"]["custom_openai"].update(base_url="http://127.0.0.1:11434/v1", default_model="llama:8b")
         with patch.object(codex, "call_openai_api", return_value=(0, dict(ok=True, response="ok"))) as call:
-            rc, out = codex.run_codex_task(prompt="x", model="llama:8b", workdir=self.root,
+            rc, out = codex.run_codex_task(prompt="x", model="llama:8b", workdir=self.work,
                                            cfg=self.cfg, backend="api")
             self.assertEqual(rc, 0, out)
             self.assertEqual(call.call_args.kwargs["provider_name"], "custom_openai")
@@ -512,7 +516,7 @@ class Studio(Isolated):
             gate.wait(timeout=2)
             return 0, dict(ok=True, thread_id="id-123", last_message="done")
         with patch.object(web, "run_codex_task", side_effect=wait):
-            status, data = self.request("/api/app/run", dict(kind="codex", prompt="x", workdir=str(self.root)))
+            status, data = self.request("/api/app/run", dict(kind="codex", prompt="x", workdir=str(self.work)))
             self.assertEqual(status, 200)
             route = "/api/app/jobs/"+data["job_id"]
             self.assertEqual(self.request(route, headers={})[0], 403)

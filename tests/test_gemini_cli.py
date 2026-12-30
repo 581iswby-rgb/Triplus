@@ -34,6 +34,17 @@ def _snap(gem_pct: float | None = 85.0, *, ag_ok: bool = True, cli_avail: bool =
 
 
 class GeminiCliFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {
+            "TRIPLUS_CONFIG": str(Path(tmp.name) / "nonexistent-config.json"),
+            "TRIPLUS_SECRETS_FILE": "",
+            "TRIPLUS_QUOTA_CACHE_FILE": "",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
     def _make_executable(self, path: Path, content: str) -> str:
         if sys.platform == "win32":
             popen = subprocess.Popen

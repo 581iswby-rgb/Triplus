@@ -64,6 +64,9 @@ class WindowsPathTests(unittest.TestCase):
 
 class WindowsProcessTests(unittest.TestCase):
     def setUp(self):
+        env = patch.dict(os.environ, {"TRIPLUS_SECRETS_FILE": ""})
+        env.start()
+        self.addCleanup(env.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()

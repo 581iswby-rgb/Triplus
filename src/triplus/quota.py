@@ -26,7 +26,7 @@ from typing import Any
 from . import __version__
 from .config import DEFAULT_CONFIG, find_agy_binary, find_codex_binary, find_gemini_binary, load_config, resolve_telemetry_path, default_telemetry_path, resolve_quota_cache_path
 from .stats import load_runs, normalize_usage, summarize_runs
-from .secrets import list_provider_statuses
+from .secrets import PROVIDER_ENV_VARS, list_provider_statuses
 from .providers import available_provider, provider_config
 from .routing import rank_codex_models
 from .security import escape_html_text, redact_sensitive, terminate_process_tree as _terminate_process_tree, windows_subprocess_kwargs
@@ -703,7 +703,7 @@ def collect_snapshot(
     t_path = runs_file if runs_file is not None else resolve_telemetry_path(loaded)
     stats_runs_path = runs_file if runs_file is not None else (resolve_telemetry_path(loaded) or default_telemetry_path())
     now = dt.datetime.now(dt.timezone.utc)
-    statuses = list_provider_statuses(loaded)
+    env_flags = {p: bool(os.environ.get(v, "").strip()) for p, v in PROVIDER_ENV_VARS.items()}
     cache_allowed = cache_file is not None or (agy_bin is None and codex_bin is None)
     cpath = resolve_quota_cache_path(loaded, cache_file) if cache_allowed else None
     if max_age_seconds is not None and max_age_seconds > 0 and cpath is not None:
@@ -712,7 +712,7 @@ def collect_snapshot(
             if isinstance(cached, dict) and (cached.get("antigravity", {}).get("ok") or cached.get("codex", {}).get("ok")):
                 ts = _parse_iso_utc(cached.get("collected_at_utc"))
                 routing = cached.get("routing") or {}
-                if (cached.get("api_providers") == statuses
+                if (cached.get("api_env_flags", env_flags) == env_flags
                         and not any(cached.get(k, {}).get("source") == "api_budget" for k in ("antigravity", "codex"))
                         and loaded.get("api", {}).get("prefer_mode") != "api"
                         and ts is not None and -5 <= (now - ts).total_seconds() <= max_age_seconds
@@ -725,6 +725,7 @@ def collect_snapshot(
         except (OSError, ValueError, TypeError, AttributeError):
             pass
 
+    statuses = list_provider_statuses(loaded)
     resolved_agy = agy_bin if agy_bin is not None else find_agy_binary(loaded)
     resolved_codex = codex_bin if codex_bin is not None else find_codex_binary(loaded)
     resolved_gemini = gemini_bin if gemini_bin is not None else find_gemini_binary(loaded)
@@ -771,6 +772,7 @@ def collect_snapshot(
         "collected_at_utc": now.isoformat().replace("+00:00", "Z"),
         "collected_at_local": now.astimezone(_local_tz()).strftime("%Y-%m-%d %H:%M:%S %Z"),
         "api_providers": statuses,
+        "api_env_flags": env_flags,
         "compact_bar": compact,
         "antigravity": ag,
         "codex": codex,

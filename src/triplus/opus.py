@@ -351,7 +351,7 @@ def invoke_agy(
                 was_truncated = True
 
         env = os.environ.copy()
-        if "GEMINI_API_KEY" not in env:
+        if "GEMINI_API_KEY" not in env and not str(model_id).lower().startswith("claude"):
             key = get_api_key("gemini")[0]
             if key:
                 env["GEMINI_API_KEY"] = key

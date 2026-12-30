@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 import tempfile
@@ -157,6 +158,11 @@ class EfficiencyTests(unittest.TestCase):
 
 
 class P2P3Tests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"TRIPLUS_SECRETS_FILE": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_codex_native_flags_exec_and_resume(self):
         from triplus.codex import run_codex_task
         with tempfile.TemporaryDirectory() as td:

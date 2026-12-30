@@ -9,8 +9,9 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .config import (DEFAULT_CONFIG, default_config_path, load_config, resolve_telemetry_path,
-                     state_dir, windows_powershell_path, write_private_json)
+from .config import (DEFAULT_CONFIG, default_config_path, load_config, resolve_models_cache_path,
+                     resolve_quota_cache_path, resolve_telemetry_path, state_dir,
+                     windows_powershell_path, write_private_json)
 from .security import windows_subprocess_kwargs
 
 KNOWN_PROVIDERS = ("gemini", "anthropic", "openai", "custom_openai")
@@ -82,9 +83,19 @@ def get_api_key(provider: str) -> tuple[str | None, str]:
             value = _read(_path()).get(provider, "").strip()
             if value and source == "dpapi":
                 value = _dpapi(value, _DECRYPT)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, NotImplementedError, subprocess.TimeoutExpired):
         return None, "none"
     return (value, source) if value else (None, "none")
+
+
+def _invalidate_caches() -> None:
+    for resolver in (resolve_quota_cache_path, resolve_models_cache_path):
+        try:
+            cpath = resolver()
+            if cpath is not None:
+                cpath.unlink(missing_ok=True)
+        except (OSError, ValueError, NotImplementedError):
+            pass
 
 
 def _update(provider: str, secret: str | None) -> None:
@@ -102,6 +113,7 @@ def _update(provider: str, secret: str | None) -> None:
         proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=5, check=False)
         if proc.returncode and not (secret is None and proc.returncode == 44):
             raise OSError("Keychain 操作失败")
+        _invalidate_caches()
         return
     with _lock:
         path = _path()
@@ -116,6 +128,7 @@ def _update(provider: str, secret: str | None) -> None:
         else:
             data[provider] = _dpapi(secret, _ENCRYPT) if source == "dpapi" else secret
         write_private_json(path, data)
+    _invalidate_caches()
 
 
 def set_api_key(provider: str, secret: str) -> None:
